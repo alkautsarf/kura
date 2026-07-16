@@ -5,6 +5,27 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.24] - 2026-07-16
+
+### Fixed
+- Dapp connections did not survive a page reload. `upsertSession()` had existed in `core/config.ts` since v0.1.0 with **zero callers**, so `~/.kura/state.json` never held a single dapp session and the TUI connections view `[c]` always read "no active connections". The shim kept authorization only in page memory, so a reload reset `eth_accounts` to `[]`; wagmi's reconnect requires a non-empty `eth_accounts` on load, so it never restored, while dapps that persist their own auth (Privy on pc.0g.ai) kept asserting a connection, leaving a half-authenticated limbo where sign-in could not complete. An approved connect now persists a per-origin grant, and the shim rehydrates from it before answering any RPC. The reported "chain resets to 0x1" was the same defect, not a second one: `currentChainId` was page memory too.
+- Signing resolved the signer from the global `default_wallet` instead of the wallet the origin was actually connected with. After changing the TUI default, a connected dapp would display and build calldata for the granted address while `eth_sendTransaction` / `personal_sign` signed from the new default: a wrong-wallet send, or a SIWE signature the dapp rejects. Signing now honours the wallet pinned by the grant; `connect` still establishes the pin from the default, and `wallet_requestPermissions` is how an origin is re-pointed at another wallet.
+- `state.json` mutations were an unsynchronized whole-file read-modify-write, and sessions made it reachable (written on connect and on every dapp chain switch, unlike wallets, which only change during interactive setup). Concurrent writers could drop a grant or a wallet profile, and a chain persist racing a revoke could resurrect the revoked grant. Writes are now serialized through `mutateState()`, `writeState` renames atomically so a reader can never see a truncated file (`readState` reports a parse failure as an empty state, indistinguishable from "everything vanished"), and the chain update is a single read-check-write.
+
+### Added
+- `GET /session?origin=` rehydrates an injected provider on page load and never prompts; `POST /session/chain` persists `wallet_switchEthereumChain` per origin. Both auth-gated. Grants are only ever created by an approved connect.
+- EIP-2255 conformance: `wallet_getPermissions` reports the live grant, `wallet_requestPermissions` always prompts, and `wallet_revokePermissions` now actually deletes the stored grant (a dapp-side disconnect that only cleared page state would silently reconnect on the next reload). The TUI `[c]` view revokes the same record, and both paths are recorded as `dapp_connected` / `dapp_revoked` audit events carrying the `source` key that `kura audit --source` filters on.
+
+### Security
+- Opaque origins can no longer hold or claim a grant. The userscript matches `*://*/*` with no `@noframes`, so it injects into subframes, where a sandboxed iframe's `location.origin` serializes to the string `"null"`. That was accepted as a grant key, so a single approval from any such frame would have been served to every unrelated sandboxed iframe on the web. Both the daemon and the shim now require a bare `http(s)` origin.
+- A grant is invalidated when the wallet behind its name is re-imported against a different key, so a rotated wallet can never be served silently under an old authorization. A wallet name that merely fails to resolve no longer destroys the grant from inside a GET.
+- `eth_requestAccounts` re-checks the grant with the daemon instead of trusting page memory, so a TUI revoke is honoured by tabs that are already open rather than only after a reload.
+
+### Changed
+- `wallet_switchEthereumChain` asks the daemon before applying and answers EIP-3085 `4902 Unrecognized chain ID` for a chain kura cannot serve, instead of reporting success and then failing every later call with an opaque RPC error. Chain ids are normalized to canonical hex. `wallet_addEthereumChain` reports an actionable error for an unconfigured chain rather than silently accepting.
+- Chain lookups re-read `chains.toml` on a miss, so a chain added by `kura chain add` works without restarting the daemon (the daemon's hot-chain cache was only ever filled at boot).
+- EIP-1193 `connect` fires once when the provider can serve RPC, on a fresh connect as well as a restore; previously only a restore emitted it, so a dapp gating its UI on `connect` worked after a reload but hung on the first connect of a session.
+
 ## [0.1.23] - 2026-05-14
 
 ### Added
@@ -49,6 +70,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `encodeErc20Transfer(to, amount)` extracted to `core/decode-tx.ts`; CLI and TUI now share one ERC20 transfer encoder.
 - `DEFAULT_HOT_CAPABILITIES` constant + `mergeChains(hot)` helper added to `core/chains.ts` so CLI and TUI add flows can't drift on capability defaults.
 
+[0.1.24]: https://github.com/alkautsarf/kura/releases/tag/v0.1.24
 [0.1.23]: https://github.com/alkautsarf/kura/releases/tag/v0.1.23
 [0.1.22]: https://github.com/alkautsarf/kura/releases/tag/v0.1.22
 [0.1.21]: https://github.com/alkautsarf/kura/releases/tag/v0.1.21

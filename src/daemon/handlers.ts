@@ -1,10 +1,18 @@
 import pkg from "../../package.json" with { type: "json" };
 import type { Address, PendingRequest, RequestKind } from "../core/types.ts";
-import { getConfig, listSessions, listWallets, removeSession, getWallet } from "../core/config.ts";
-import { loadAllChains, getKnownChain } from "../core/chains.ts";
+import {
+  getConfig,
+  listSessions,
+  listWallets,
+  removeSession,
+  upsertSession,
+  updateSessionChain,
+  getWallet,
+} from "../core/config.ts";
+import { loadAllChains, getKnownChain, reloadHotChains } from "../core/chains.ts";
 import { decide, enqueue, enrich, get, list as listPending, reset as resetPending } from "./requests.ts";
 import { recentEvents, sseStream, subscribe } from "./events.ts";
-import { readAudit } from "../core/audit-log.ts";
+import { readAudit, logAudit } from "../core/audit-log.ts";
 import { buildPortfolio, buildPortfolioAll } from "../core/portfolio.ts";
 import { fetchActivity, archiveHead } from "../core/history.ts";
 import { decodeCalldata } from "../core/decode.ts";
@@ -32,6 +40,37 @@ function badRequest(msg: string): Response {
 
 function notFound(): Response {
   return json({ error: "not found" }, { status: 404 });
+}
+
+// A grant may only ever be keyed by a real web origin. The shim reads
+// `location.origin`, which serializes to the string "null" for every opaque
+// origin (sandboxed iframe, data: URL) on every site: approving one such frame
+// would otherwise write a sessions["null"] record that every unrelated sandboxed
+// frame on the web would then be handed. Anything that isn't a bare http(s)
+// scheme://host[:port] is refused.
+function validOrigin(origin: string | undefined | null): string | null {
+  if (!origin) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(origin);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+  // new URL("https://x/path").origin drops the path, so compare to reject any
+  // input carrying more than the origin itself.
+  if (parsed.origin !== origin) return null;
+  return parsed.origin;
+}
+
+// getKnownChain only sees the hot-chain cache the daemon fills once at boot
+// (daemon/index.ts). A chain added afterwards by `kura chain add` (a separate
+// process, which reloads only its own cache) is on disk but invisible here, so
+// re-read from disk before concluding a chain is unknown.
+async function knownChain(chainId: number): Promise<boolean> {
+  if (getKnownChain(chainId)) return true;
+  await reloadHotChains().catch(() => {});
+  return !!getKnownChain(chainId);
 }
 
 export const handleHealth: JsonHandler = async () => {
@@ -72,7 +111,81 @@ export const handleConnectionsRevoke: JsonHandler = async (req) => {
   const origin = url.searchParams.get("origin");
   if (!origin) return badRequest("origin required");
   await removeSession(origin);
+  // `source` is the key readAudit and `kura audit --source` filter on, so it has
+  // to match the shim:<origin> form that request_resolved uses, or the
+  // grant-lifecycle records drop out of exactly the query that looks for them.
+  void logAudit("dapp_revoked", {
+    origin,
+    source: `shim:${origin}`,
+    via: url.searchParams.get("via") === "dapp" ? "dapp" : "tui",
+  }).catch(() => {});
   return json({ ok: true });
+};
+
+// The shim calls this at first RPC on a page to rehydrate the provider after a
+// reload. It never prompts: an empty accounts array is a valid "not authorized
+// here" answer. Only eth_requestAccounts / wallet_requestPermissions prompt.
+export const handleSessionGet: JsonHandler = async (_req, url) => {
+  const raw = url.searchParams.get("origin");
+  if (!raw) return badRequest("origin required");
+  const origin = validOrigin(raw);
+  const empty = { origin: raw, accounts: [] as string[], chainId: null };
+  if (!origin) return json(empty);
+  const sessions = await listSessions();
+  const session = sessions[origin];
+  if (!session) return json(empty);
+  const wallet = await getWallet(session.walletName);
+  // Wallet name no longer resolves. That could be a real deletion or a
+  // transient read, and either way the grant is inert because there is nothing
+  // to sign with, so report no accounts without destroying the record from
+  // inside a GET.
+  if (!wallet) return json(empty);
+  // The name resolves to a different key than the one the grant was approved
+  // for (wallet re-imported). This is definitive, so drop the grant: the user
+  // must re-approve against the address the popup will actually show.
+  if (wallet.address.toLowerCase() !== session.address.toLowerCase()) {
+    await removeSession(origin);
+    void logAudit("dapp_revoked", {
+      origin,
+      source: `shim:${origin}`,
+      via: "wallet-rotated",
+    }).catch(() => {});
+    return json(empty);
+  }
+  // A hot chain can be dropped after a grant; fall back to the shim default
+  // rather than handing back a chainId that /rpc would reject.
+  const chainId = (await knownChain(session.chainId)) ? session.chainId : null;
+  // Only what the provider needs. The wallet's local nickname and connect time
+  // are the TUI's business (/connections), and this response body is the one
+  // thing here that travels toward a page.
+  return json({ origin, accounts: [wallet.address], chainId });
+};
+
+// Persist a wallet_switchEthereumChain so the dapp lands on the right chain
+// after a reload. Only meaningful for an origin that already has a grant;
+// an un-connected origin keeps its switch in shim memory only.
+export const handleSessionChain: JsonHandler = async (req) => {
+  if (req.method !== "POST") return badRequest("POST only");
+  let body: { origin?: string; chainId?: number };
+  try {
+    body = (await req.json()) as typeof body;
+  } catch {
+    return badRequest("invalid JSON body");
+  }
+  const origin = validOrigin(body.origin);
+  const chainId = Number(body.chainId);
+  if (!origin || !Number.isFinite(chainId) || chainId <= 0) {
+    return badRequest("origin and chainId required");
+  }
+  // `known` is reported separately from `persisted` because the shim has to act
+  // on them differently: an unknown chain must surface EIP-3085 4902 to the
+  // dapp, whereas a known chain with no grant yet is a perfectly good in-page
+  // switch that simply has nowhere to be stored.
+  if (!(await knownChain(chainId))) {
+    return json({ ok: false, known: false, persisted: false, reason: `unknown chain ${chainId}` });
+  }
+  const persisted = await updateSessionChain(origin, chainId);
+  return json({ ok: true, known: true, persisted });
 };
 
 export const handleAudit: JsonHandler = async (_req, url) => {
@@ -125,6 +238,28 @@ interface IncomingRequest {
   };
 }
 
+// The grant pins the wallet an origin was connected with. Signing has to honour
+// that pin rather than the current global default: the user can change the TUI
+// default at any moment, while the dapp is still displaying (and building
+// calldata for) the address it was handed at connect. Resolving the default here
+// would sign from an address the dapp never connected to.
+//
+// `connect` deliberately does NOT use this: connect is what establishes the pin,
+// so it takes the default (or an explicit choice), and wallet_requestPermissions
+// is how a user re-points an origin at a different wallet.
+async function walletForSigning(body: IncomingRequest): Promise<string> {
+  const explicit = (body.payload as { walletName?: string }).walletName;
+  if (explicit) return explicit;
+  const origin = validOrigin(body.origin ?? sourceToOrigin(body.source));
+  if (origin) {
+    const sessions = await listSessions();
+    const session = sessions[origin];
+    if (session) return session.walletName;
+  }
+  const cfg = await getConfig();
+  return cfg.defaultWallet;
+}
+
 export const handleRequestsCreate: JsonHandler = async (req) => {
   if (req.method !== "POST") return badRequest("POST only");
   let body: IncomingRequest;
@@ -136,7 +271,7 @@ export const handleRequestsCreate: JsonHandler = async (req) => {
   if (!body.kind || !body.chainId || !body.source) {
     return badRequest("kind, chainId, source required");
   }
-  if (!getKnownChain(body.chainId)) {
+  if (!(await knownChain(body.chainId))) {
     return badRequest(`unknown chain ${body.chainId}`);
   }
   const pending: PendingRequest = {
@@ -199,8 +334,7 @@ export const handleRequestsCreate: JsonHandler = async (req) => {
   const result = await enqueuePromise;
   if (result.decision === "approve" && body.kind === "eth_sendTransaction") {
     try {
-      const cfg = await getConfig();
-      const walletName = (body.payload as { walletName?: string }).walletName ?? cfg.defaultWallet;
+      const walletName = await walletForSigning(body);
       // Wait for preprocess so we have the human-readable description for the
       // Touch ID prompt. Typically preprocess completes well before the user
       // approves, so this is a no-op await.
@@ -225,13 +359,39 @@ export const handleRequestsCreate: JsonHandler = async (req) => {
   if (result.decision === "approve" && body.kind === "connect") {
     const cfg = await getConfig();
     const walletName = (body.payload as { walletName?: string }).walletName ?? cfg.defaultWallet;
-    const w = await import("../core/config.ts").then((m) => m.getWallet(walletName));
+    const w = await getWallet(walletName);
+    // Persist the grant so eth_accounts survives a page reload. Without this
+    // the dapp's provider comes back with [] and wagmi/EIP-1193 reconnect
+    // silently fails, leaving dapps that persist their own auth state (Privy)
+    // in a half-authenticated limbo.
+    const origin = validOrigin(body.origin ?? sourceToOrigin(body.source));
+    if (w?.address && origin) {
+      try {
+        await upsertSession(origin, {
+          walletName,
+          address: w.address,
+          chainId: body.chainId,
+          connectedAt: Date.now(),
+        });
+      } catch (err) {
+        // The user approved this connect and the audit log already records it.
+        // A failed write must not be reported back to the dapp as a rejection:
+        // let the page connect and lose only reload-persistence.
+        console.error(`[daemon] failed to persist session for ${origin}: ${(err as Error).message}`);
+      }
+      void logAudit("dapp_connected", {
+        origin,
+        source: body.source,
+        walletName,
+        address: w.address,
+        chainId: body.chainId,
+      }).catch(() => {});
+    }
     return json({ ...result, accounts: w?.address ? [w.address] : [] });
   }
   if (result.decision === "approve" && body.kind === "personal_sign") {
     try {
-      const cfg = await getConfig();
-      const walletName = (body.payload as { walletName?: string }).walletName ?? cfg.defaultWallet;
+      const walletName = await walletForSigning(body);
       const params = (body.payload as { params?: unknown[] }).params ?? [];
       const msgHex = params[0] as `0x${string}` | undefined;
       if (!msgHex) return json({ decision: "approve" as const, error: "no message" });
@@ -245,8 +405,7 @@ export const handleRequestsCreate: JsonHandler = async (req) => {
   }
   if (result.decision === "approve" && body.kind === "eth_signTypedData_v4") {
     try {
-      const cfg = await getConfig();
-      const walletName = (body.payload as { walletName?: string }).walletName ?? cfg.defaultWallet;
+      const walletName = await walletForSigning(body);
       const params = (body.payload as { params?: unknown[] }).params ?? [];
       const j = params[1];
       const jsonStr = typeof j === "string" ? j : JSON.stringify(j);

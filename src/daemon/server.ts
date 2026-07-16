@@ -12,6 +12,8 @@ import {
   handleEvents,
   handleConnections,
   handleConnectionsRevoke,
+  handleSessionGet,
+  handleSessionChain,
   handleAudit,
   handleRequestsList,
   handleRequestGet,
@@ -45,6 +47,12 @@ const ROUTES: Route[] = [
   { method: "GET", pattern: /^\/events$/, handler: handleEvents, authRequired: true },
   { method: "GET", pattern: /^\/connections$/, handler: handleConnections, authRequired: true },
   { method: "DELETE", pattern: /^\/connections$/, handler: handleConnectionsRevoke, authRequired: true },
+  // /session is the shim's per-origin authorization record: GET rehydrates the
+  // provider on page load (never prompts), POST /session/chain persists a
+  // wallet_switchEthereumChain. Grants are only ever created by an approved
+  // connect in handleRequestsCreate.
+  { method: "GET", pattern: /^\/session$/, handler: handleSessionGet, authRequired: true },
+  { method: "POST", pattern: /^\/session\/chain$/, handler: handleSessionChain, authRequired: true },
   { method: "GET", pattern: /^\/audit$/, handler: handleAudit, authRequired: true },
   { method: "GET", pattern: /^\/requests$/, handler: handleRequestsList, authRequired: true },
   { method: "GET", pattern: /^\/requests\/[a-zA-Z0-9-]+$/, handler: handleRequestGet, authRequired: true },

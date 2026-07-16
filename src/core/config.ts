@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile, rename } from "node:fs/promises";
 import { dirname } from "node:path";
 import type { KuraConfig, WalletProfile } from "./types.ts";
 import { KURA_HOME, PATH_CONFIG, PATH_STATE } from "./paths.ts";
@@ -131,7 +131,44 @@ export async function readState(path: string = PATH_STATE): Promise<StateFile> {
 export async function writeState(state: StateFile, path: string = PATH_STATE): Promise<void> {
   await ensureKuraHome();
   state.lastUpdated = new Date().toISOString();
-  await writeFile(path, JSON.stringify(state, null, 2), { mode: 0o600 });
+  // Write to a temp file and rename, so a concurrent reader can never observe a
+  // half-written file. readState reports a parse failure as EMPTY_STATE, which
+  // callers cannot tell apart from "genuinely empty", so a torn read looks
+  // exactly like every wallet and grant having vanished.
+  const tmp = `${path}.${process.pid}.tmp`;
+  await writeFile(tmp, JSON.stringify(state, null, 2), { mode: 0o600 });
+  await rename(tmp, path);
+}
+
+// Serializes read-modify-write cycles against state.json. Every mutation loads
+// the whole file and writes it back whole (wallets and sessions together), so
+// two concurrent mutators each write back the snapshot they read and the loser's
+// change disappears. Dapp sessions are what made this reachable: they are
+// written on connect and on every dapp-driven chain switch, unlike wallets,
+// which only change during interactive setup.
+//
+// This orders writers within one process. The daemon is the only writer of
+// sessions, so that is the race that matters here.
+let stateQueue: Promise<unknown> = Promise.resolve();
+
+export function mutateState<T>(
+  fn: (state: StateFile) => T | Promise<T>,
+  path: string = PATH_STATE,
+): Promise<T> {
+  const run = async (): Promise<T> => {
+    const state = await readState(path);
+    const result = await fn(state);
+    await writeState(state, path);
+    return result;
+  };
+  // Chain onto the queue regardless of whether the previous mutation settled or
+  // threw; one failed write must not wedge every later one.
+  const next = stateQueue.then(run, run);
+  stateQueue = next.then(
+    () => {},
+    () => {},
+  );
+  return next;
 }
 
 export async function listWallets(): Promise<WalletProfile[]> {
@@ -145,10 +182,10 @@ export async function isBiometryMigrated(): Promise<boolean> {
 }
 
 export async function markBiometryMigrated(): Promise<void> {
-  const state = await readState();
-  if (state.biometryMigrated === true) return;
-  state.biometryMigrated = true;
-  await writeState(state);
+  if (await isBiometryMigrated()) return;
+  await mutateState((state) => {
+    state.biometryMigrated = true;
+  });
 }
 
 export async function getWallet(name: string): Promise<WalletProfile | null> {
@@ -157,15 +194,15 @@ export async function getWallet(name: string): Promise<WalletProfile | null> {
 }
 
 export async function upsertWallet(profile: WalletProfile): Promise<void> {
-  const state = await readState();
-  state.wallets[profile.name] = profile;
-  await writeState(state);
+  await mutateState((state) => {
+    state.wallets[profile.name] = profile;
+  });
 }
 
 export async function removeWallet(name: string): Promise<void> {
-  const state = await readState();
-  delete state.wallets[name];
-  await writeState(state);
+  await mutateState((state) => {
+    delete state.wallets[name];
+  });
 }
 
 export async function listSessions(): Promise<StateFile["sessions"]> {
@@ -177,13 +214,26 @@ export async function upsertSession(
   origin: string,
   session: StateFile["sessions"][string],
 ): Promise<void> {
-  const state = await readState();
-  state.sessions[origin] = session;
-  await writeState(state);
+  await mutateState((state) => {
+    state.sessions[origin] = session;
+  });
 }
 
 export async function removeSession(origin: string): Promise<void> {
-  const state = await readState();
-  delete state.sessions[origin];
-  await writeState(state);
+  await mutateState((state) => {
+    delete state.sessions[origin];
+  });
+}
+
+// Read-check-write in one queued cycle. Doing this as listSessions() followed by
+// upsertSession() would leave a window where a revoke lands in between, and the
+// write would resurrect the grant the user just destroyed. Returns false when
+// the origin has no grant to update.
+export async function updateSessionChain(origin: string, chainId: number): Promise<boolean> {
+  return mutateState((state) => {
+    const session = state.sessions[origin];
+    if (!session) return false;
+    session.chainId = chainId;
+    return true;
+  });
 }
