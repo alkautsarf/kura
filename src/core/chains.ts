@@ -10,7 +10,7 @@ export const DEFAULT_HOT_CAPABILITIES: ChainCapabilities = {
   contractSource: "none",
 };
 
-const ALCHEMY_PLACEHOLDER = "${ALCHEMY}";
+export const ALCHEMY_PLACEHOLDER = "${ALCHEMY}";
 
 function alchemyUrl(network: string): string {
   return `https://${network}-mainnet.g.alchemy.com/v2/${ALCHEMY_PLACEHOLDER}`;
@@ -29,6 +29,8 @@ export const BUNDLED_CHAINS: KuraChainConfig[] = [
     rpcUrl: alchemyUrl("eth"),
     explorer: "https://etherscan.io",
     alchemyNetwork: "eth-mainnet",
+    ankrChain: "eth",
+    ankrAdvanced: "eth",
     hyperSyncUrl: "https://eth.hypersync.xyz",
     capabilities: {
       history: "hypersync",
@@ -45,6 +47,8 @@ export const BUNDLED_CHAINS: KuraChainConfig[] = [
     rpcUrl: alchemyUrl("base"),
     explorer: "https://basescan.org",
     alchemyNetwork: "base-mainnet",
+    ankrChain: "base",
+    ankrAdvanced: "base",
     hyperSyncUrl: "https://base.hypersync.xyz",
     capabilities: {
       history: "hypersync",
@@ -61,6 +65,8 @@ export const BUNDLED_CHAINS: KuraChainConfig[] = [
     rpcUrl: alchemyUrl("arb"),
     explorer: "https://arbiscan.io",
     alchemyNetwork: "arb-mainnet",
+    ankrChain: "arbitrum",
+    ankrAdvanced: "arbitrum",
     hyperSyncUrl: "https://arbitrum.hypersync.xyz",
     capabilities: {
       history: "hypersync",
@@ -77,6 +83,8 @@ export const BUNDLED_CHAINS: KuraChainConfig[] = [
     rpcUrl: alchemyUrl("bnb"),
     explorer: "https://bscscan.com",
     alchemyNetwork: "bnb-mainnet",
+    ankrChain: "bsc",
+    ankrAdvanced: "bsc",
     hyperSyncUrl: "https://bsc.hypersync.xyz",
     capabilities: {
       history: "hypersync",
@@ -93,6 +101,7 @@ export const BUNDLED_CHAINS: KuraChainConfig[] = [
     rpcUrl: alchemyUrl("monad"),
     explorer: "https://monadscan.com",
     alchemyNetwork: "monad-mainnet",
+    ankrChain: "monad_mainnet",
     hyperSyncUrl: "https://monad.hypersync.xyz",
     capabilities: {
       history: "hypersync",
@@ -113,6 +122,8 @@ export const KNOWN_TESTNETS: KuraChainConfig[] = [
     rpcUrl: alchemyTestnetUrl("eth-sepolia"),
     explorer: "https://sepolia.etherscan.io",
     alchemyNetwork: "eth-sepolia",
+    ankrChain: "eth_sepolia",
+    ankrAdvanced: "eth_sepolia",
     hyperSyncUrl: "https://sepolia.hypersync.xyz",
     capabilities: {
       history: "hypersync",
@@ -130,6 +141,7 @@ export const KNOWN_TESTNETS: KuraChainConfig[] = [
     rpcUrl: alchemyTestnetUrl("monad-testnet"),
     explorer: "https://testnet.monadscan.com",
     alchemyNetwork: "monad-testnet",
+    ankrChain: "monad_testnet",
     hyperSyncUrl: "https://monad-testnet.hypersync.xyz",
     capabilities: {
       history: "hypersync",
@@ -162,9 +174,8 @@ export function getBundledChain(id: number): KuraChainConfig | undefined {
   return KNOWN_BY_ID.get(id);
 }
 
-export function resolveRpcUrl(chain: KuraChainConfig, alchemyKey: string): string {
-  return chain.rpcUrl.replace(ALCHEMY_PLACEHOLDER, alchemyKey);
-}
+// RPC URL resolution (provider choice, Ankr, per-chain overrides) lives in
+// providers.ts resolveChainRpcUrl.
 
 interface HotLoadEntry {
   id: number;

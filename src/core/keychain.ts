@@ -240,6 +240,15 @@ export async function readAlchemyKey(): Promise<string> {
   return match[1]!;
 }
 
+// Ankr premium key, read from the stored rpc-url (https://rpc.ankr.com/<chain>/<key>).
+// Returns null when absent so callers can fall back to Alchemy.
+export async function readAnkrKey(): Promise<string | null> {
+  const rpcUrl = await readPassword(SVC_ANKR_RPC, "rpc-url");
+  if (!rpcUrl) return null;
+  const match = rpcUrl.match(/rpc\.ankr\.com\/[a-z0-9_]+\/([A-Za-z0-9_-]{20,})/);
+  return match ? match[1]! : null;
+}
+
 export async function readEnvioToken(): Promise<string> {
   const v = await readPassword(SVC_ENVIO, "hypersync-token");
   if (!v) throw new KeychainError(`no HyperSync token in keychain (${SVC_ENVIO})`);

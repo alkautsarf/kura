@@ -1,7 +1,8 @@
 import { createWalletClient, formatUnits, http, hexToString, type Hex, type Address } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
-import { getKnownChain, resolveRpcUrl } from "./chains.ts";
-import { readWalletKey, readAlchemyKey } from "./keychain.ts";
+import { getKnownChain } from "./chains.ts";
+import { resolveChainRpcUrl } from "./providers.ts";
+import { readWalletKey } from "./keychain.ts";
 import { logAudit } from "./audit-log.ts";
 import { describeTypedData } from "./decode-tx.ts";
 
@@ -41,8 +42,7 @@ export async function signAndSend(input: SignSendInput): Promise<{ txHash: Hex }
   if (!key) throw new Error(`wallet ${input.walletName} not in keychain`);
   const normalized = (key.startsWith("0x") ? key : "0x" + key) as Hex;
   const account = privateKeyToAccount(normalized);
-  const alchemy = await readAlchemyKey();
-  const url = resolveRpcUrl(chain, alchemy);
+  const url = await resolveChainRpcUrl(chain);
   const walletClient = createWalletClient({
     account,
     chain: { id: chain.id, name: chain.name, nativeCurrency: { name: chain.symbol, symbol: chain.symbol, decimals: 18 }, rpcUrls: { default: { http: [url] } } },

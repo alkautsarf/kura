@@ -5,6 +5,9 @@ export const KURA_HOME = process.env.KURA_HOME ?? join(homedir(), ".kura");
 
 export const PATH_CONFIG = join(KURA_HOME, "config.toml");
 export const PATH_CHAINS = join(KURA_HOME, "chains.toml");
+// Runtime RPC routing (provider choice + per-chain URL overrides). Re-read by
+// the daemon whenever its mtime changes, so swapping RPCs needs no release.
+export const PATH_RPC = join(KURA_HOME, "rpc.toml");
 export const PATH_STATE = join(KURA_HOME, "state.json");
 export const PATH_POLICY = join(KURA_HOME, "policy.json");
 export const PATH_AUDIT = join(KURA_HOME, "audit.jsonl");

@@ -36,6 +36,7 @@ async function main() {
     case "watch":
     case "wallet":
     case "chain":
+    case "rpc":
     case "proxy":
     case "reset": {
       const { run: runCli } = await import("./cli/index.ts");
@@ -63,6 +64,7 @@ Usage:
   kura watch                 stream daemon SSE events
   kura wallet                manage wallets (list / add / use / remove / show)
   kura chain                 manage chains (list / add / remove / show)
+  kura rpc                   RPC routing: provider (auto/ankr/alchemy) + per-chain URL overrides, live
   kura install-shim          (re)install qutebrowser userscript
   kura daemon                run as background daemon
   kura proxy                 run csp-strip HTTPS proxy (also auto-started by daemon if enabled in config)

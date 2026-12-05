@@ -7,8 +7,8 @@ import {
   sepolia,
 } from "viem/chains";
 import type { KuraChainConfig } from "./types.ts";
-import { resolveRpcUrl, getKnownChain } from "./chains.ts";
-import { readAlchemyKey } from "./keychain.ts";
+import { getKnownChain } from "./chains.ts";
+import { clearProviderKeys, refreshRpcSettings, resolveChainRpcUrl, rpcSettingsGeneration } from "./providers.ts";
 
 const VIEM_BUILTIN: Record<number, Chain> = {
   1: mainnet,
@@ -36,20 +36,20 @@ function chainToViem(chain: KuraChainConfig, rpcUrl: string): Chain {
 }
 
 const clientCache = new Map<number, PublicClient>();
-let alchemyKeyCache: string | null = null;
-
-async function getAlchemyKey(): Promise<string> {
-  if (!alchemyKeyCache) alchemyKeyCache = await readAlchemyKey();
-  return alchemyKeyCache;
-}
+let builtForGeneration = -1;
 
 export async function getClient(chainId: number): Promise<PublicClient> {
+  // rpc.toml changed (kura rpc set/provider, or a hand edit): rebuild clients.
+  await refreshRpcSettings();
+  if (builtForGeneration !== rpcSettingsGeneration()) {
+    clientCache.clear();
+    builtForGeneration = rpcSettingsGeneration();
+  }
   const cached = clientCache.get(chainId);
   if (cached) return cached;
   const chain = getKnownChain(chainId);
   if (!chain) throw new Error(`unknown chain ${chainId}`);
-  const key = await getAlchemyKey();
-  const url = resolveRpcUrl(chain, key);
+  const url = await resolveChainRpcUrl(chain);
   const viemChain = chainToViem(chain, url);
   // viem's http transport defaults to no timeout (relies on fetch defaults),
   // so when Alchemy hangs (sticky DNS, idle connection close, slow upstream)
@@ -70,5 +70,5 @@ export async function getClient(chainId: number): Promise<PublicClient> {
 
 export function clearClientCache(): void {
   clientCache.clear();
-  alchemyKeyCache = null;
+  clearProviderKeys();
 }

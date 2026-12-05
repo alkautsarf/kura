@@ -1,0 +1,221 @@
+import { existsSync, statSync } from "node:fs";
+import { readFile, writeFile, rename } from "node:fs/promises";
+import { readAlchemyKey, readAnkrKey, readPassword } from "./keychain.ts";
+import { getKnownChain, ALCHEMY_PLACEHOLDER } from "./chains.ts";
+import { ensureKuraHome } from "./config.ts";
+import { PATH_RPC } from "./paths.ts";
+import type { KuraChainConfig } from "./types.ts";
+
+// ---------------------------------------------------------------------------
+// RPC routing, read at runtime from ~/.kura/rpc.toml:
+//
+//   provider = "auto"          # auto (Ankr, then Alchemy) | ankr | alchemy
+//   [overrides]
+//   "1" = "https://example-node/${ANKR}"          # placeholders: ${ANKR} ${ALCHEMY}
+//   "8453" = "keychain:dev.rpc.quicknode:rpc-url" # whole URL stored in the keychain
+//
+// The file is re-read whenever its mtime changes, so `kura rpc set ...` (or a
+// hand edit) takes effect on the running daemon's next request.
+// ---------------------------------------------------------------------------
+
+export type RpcProvider = "auto" | "ankr" | "alchemy";
+export const RPC_PROVIDERS: RpcProvider[] = ["auto", "ankr", "alchemy"];
+
+export interface RpcSettings {
+  provider: RpcProvider;
+  overrides: Record<string, string>;
+}
+
+const DEFAULT_SETTINGS: RpcSettings = { provider: "auto", overrides: {} };
+
+let settings: RpcSettings = DEFAULT_SETTINGS;
+let settingsMtime = -1;
+let settingsGeneration = 0;
+let lastStatAt = 0;
+const STAT_THROTTLE_MS = 1_000;
+
+function currentMtime(path: string): number {
+  try {
+    return statSync(path).mtimeMs;
+  } catch {
+    return 0; // ENOENT: no rpc.toml, defaults apply
+  }
+}
+
+export async function readRpcSettings(path: string = PATH_RPC): Promise<RpcSettings> {
+  if (!existsSync(path)) return { ...DEFAULT_SETTINGS, overrides: {} };
+  try {
+    const raw = Bun.TOML.parse(await readFile(path, "utf8")) as { provider?: string; overrides?: Record<string, unknown> };
+    const provider = RPC_PROVIDERS.includes(raw.provider as RpcProvider) ? (raw.provider as RpcProvider) : "auto";
+    const overrides: Record<string, string> = {};
+    for (const [k, v] of Object.entries(raw.overrides ?? {})) if (typeof v === "string" && v.trim()) overrides[String(k)] = v.trim();
+    return { provider, overrides };
+  } catch {
+    return { ...DEFAULT_SETTINGS, overrides: {} };
+  }
+}
+
+export async function writeRpcSettings(next: RpcSettings, path: string = PATH_RPC): Promise<void> {
+  await ensureKuraHome();
+  const lines = [
+    "# kura RPC routing. Edit freely or use `kura rpc`; the daemon picks changes up live.",
+    `provider = ${JSON.stringify(next.provider)}`,
+    "",
+    "[overrides]",
+    ...Object.entries(next.overrides)
+      .sort(([a], [b]) => Number(a) - Number(b))
+      .map(([id, url]) => `${JSON.stringify(id)} = ${JSON.stringify(url)}`),
+    "",
+  ];
+  const tmp = `${path}.${process.pid}.tmp`;
+  await writeFile(tmp, lines.join("\n"), { mode: 0o600 });
+  await rename(tmp, path);
+}
+
+/**
+ * Reloads rpc.toml if it changed (stat throttled to once a second). Every
+ * change bumps a generation counter that consumers compare against the one
+ * they built with, so no caller can swallow the change for another, and
+ * clears the cached provider keys so a rotated key is picked up too.
+ */
+export async function refreshRpcSettings(): Promise<void> {
+  const now = Date.now();
+  if (settingsMtime !== -1 && now - lastStatAt < STAT_THROTTLE_MS) return;
+  lastStatAt = now;
+  const m = currentMtime(PATH_RPC);
+  if (m === settingsMtime) return;
+  settings = await readRpcSettings();
+  if (settingsMtime !== -1) {
+    settingsGeneration++;
+    clearProviderKeys();
+  }
+  settingsMtime = m;
+}
+
+/** Bumps whenever rpc.toml changes; cache owners rebuild when it moves. */
+export function rpcSettingsGeneration(): number {
+  return settingsGeneration;
+}
+
+export function getRpcSettings(): RpcSettings {
+  return settings;
+}
+
+// ---------------------------------------------------------------------------
+// Provider keys (keychain, cached; cleared on clearProviderKeys)
+// ---------------------------------------------------------------------------
+
+// A found key is cached for the process; a missing key (or a failed keychain
+// read) is retried after MISS_TTL_MS, so adding a key later needs no restart.
+const MISS_TTL_MS = 60_000;
+interface KeySlot { value: string | null; at: number }
+let ankrKey: KeySlot | undefined;
+let alchemyKey: KeySlot | undefined;
+
+function fresh(slot: KeySlot | undefined): slot is KeySlot {
+  return !!slot && (slot.value !== null || Date.now() - slot.at < MISS_TTL_MS);
+}
+
+export async function getAnkrKey(): Promise<string | null> {
+  if (!fresh(ankrKey)) ankrKey = { value: await readAnkrKey().catch(() => null), at: Date.now() };
+  return ankrKey.value;
+}
+
+export async function getAlchemyKeyOrNull(): Promise<string | null> {
+  if (!fresh(alchemyKey)) alchemyKey = { value: await readAlchemyKey().catch(() => null), at: Date.now() };
+  return alchemyKey.value;
+}
+
+export function clearProviderKeys(): void {
+  ankrKey = undefined;
+  alchemyKey = undefined;
+}
+
+const ANKR_PLACEHOLDER = "${ANKR}";
+
+// Throws instead of returning null: an override the user configured (often a
+// private RPC for sending) must never silently fall back to a public one.
+async function expandOverride(chainId: number, value: string): Promise<string> {
+  const fail = (why: string): never => {
+    throw new Error(`rpc override for chain ${chainId} unusable: ${why} (fix or remove with \`kura rpc unset ${chainId}\`)`);
+  };
+  let url = value;
+  if (url.startsWith("keychain:")) {
+    const [, service, account = "rpc-url"] = url.split(":");
+    if (!service) fail("empty keychain service");
+    const stored = await readPassword(service!, account).catch(() => null);
+    if (!stored) fail(`keychain item ${service}/${account} not readable`);
+    url = stored!.trim();
+  }
+  if (url.includes(ANKR_PLACEHOLDER)) {
+    const k = await getAnkrKey();
+    if (!k) fail("no Ankr key in keychain (dev.rpc.ankr)");
+    url = url.replaceAll(ANKR_PLACEHOLDER, k!);
+  }
+  if (url.includes(ALCHEMY_PLACEHOLDER)) {
+    const k = await getAlchemyKeyOrNull();
+    if (!k) fail("no Alchemy key in keychain (dev.api.alchemy)");
+    url = url.replaceAll(ALCHEMY_PLACEHOLDER, k!);
+  }
+  if (!/^https?:\/\//.test(url)) fail("not an http(s) URL");
+  return url;
+}
+
+/**
+ * The RPC URL for a chain, in priority order: a per-chain override, then the
+ * selected provider (auto = Ankr when it serves the chain, else Alchemy), then
+ * the chain's own rpcUrl (hot chains from chains.toml carry plain URLs).
+ */
+export async function resolveChainRpcUrl(chain: KuraChainConfig): Promise<string> {
+  await refreshRpcSettings();
+  const s = getRpcSettings();
+  const override = s.overrides[String(chain.id)];
+  if (override) return expandOverride(chain.id, override);
+  if (s.provider !== "alchemy" && chain.ankrChain) {
+    const k = await getAnkrKey();
+    if (k) return `https://rpc.ankr.com/${chain.ankrChain}/${k}`;
+  }
+  if (s.provider === "ankr" && chain.ankrChain) {
+    throw new Error(`provider is ankr but no Ankr key in keychain (dev.rpc.ankr)`);
+  }
+  if (!chain.rpcUrl.includes(ALCHEMY_PLACEHOLDER)) return chain.rpcUrl;
+  const alchemy = await getAlchemyKeyOrNull();
+  if (!alchemy) throw new Error(`no RPC for ${chain.name}: no Ankr route and no Alchemy key in keychain (dev.api.alchemy)`);
+  return chain.rpcUrl.replace(ALCHEMY_PLACEHOLDER, alchemy);
+}
+
+/** Redacts API keys in a URL for display. */
+export function redactUrl(url: string): string {
+  return url.replace(/([A-Za-z0-9_-]{20,})/g, (m) => `${m.slice(0, 4)}…${m.slice(-2)}`);
+}
+
+// ---------------------------------------------------------------------------
+// Ankr Advanced API (token balances + prices). Skipped when provider=alchemy.
+// ---------------------------------------------------------------------------
+
+export async function ankrAdvanced<T>(method: string, params: Record<string, unknown>, timeoutMs = 8_000): Promise<T> {
+  const key = await getAnkrKey();
+  if (!key) throw new Error("no ankr key");
+  const resp = await fetch(`https://rpc.ankr.com/multichain/${key}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (!resp.ok) throw new Error(`ankr ${method} ${resp.status}`);
+  const json = (await resp.json()) as { result?: T; error?: { message: string } };
+  if (json.error) throw new Error(`ankr ${method}: ${json.error.message}`);
+  return json.result as T;
+}
+
+export async function ankrEnabled(): Promise<boolean> {
+  await refreshRpcSettings();
+  if (getRpcSettings().provider === "alchemy") return false;
+  return !!(await getAnkrKey());
+}
+
+export async function hasAnkrAdvanced(chainId: number): Promise<string | null> {
+  const chain = getKnownChain(chainId);
+  if (!chain?.ankrAdvanced) return null;
+  return (await ankrEnabled()) ? chain.ankrAdvanced : null;
+}

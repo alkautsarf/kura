@@ -1,9 +1,9 @@
-import { readAlchemyKey } from "./keychain.ts";
 import { getKnownChain } from "./chains.ts";
+import { ankrAdvanced, hasAnkrAdvanced, ankrEnabled, getAlchemyKeyOrNull } from "./providers.ts";
 
-let key: string | null = null;
 async function getKey(): Promise<string> {
-  if (!key) key = await readAlchemyKey();
+  const key = await getAlchemyKeyOrNull();
+  if (!key) throw new Error("no Alchemy key in keychain");
   return key;
 }
 
@@ -39,24 +39,60 @@ function cachePut(key: string, usd: number | null): void {
   cache.set(key, { usd, ts: Date.now(), ttl: usd === null ? MISS_TTL_MS : HIT_TTL_MS });
 }
 
+// Lets the balance fetcher seed prices it already received (Ankr returns
+// tokenPrice with balances) so the batch price call is served from cache.
+export function primePrice(chainId: number, address: string, usd: number): void {
+  cachePut(`${chainId}:${address.toLowerCase()}`, usd);
+}
+
+// Native coin -> Ankr Advanced API chain (price of the wrapped native).
+const ANKR_NATIVE: Record<string, string> = { ETH: "eth", BNB: "bsc" };
+// Native coin -> CoinGecko id, keyless fallback for coins Ankr does not price.
+const COINGECKO_NATIVE: Record<string, string> = { ETH: "ethereum", BNB: "binancecoin", MON: "monad", "0G": "zero-gravity" };
+
+async function ankrNativePrice(symbol: string): Promise<number | null> {
+  const blockchain = ANKR_NATIVE[symbol.toUpperCase()];
+  if (!blockchain || !(await ankrEnabled())) return null;
+  try {
+    const r = await ankrAdvanced<{ usdPrice?: string }>("ankr_getTokenPrice", { blockchain });
+    const n = Number(r.usdPrice);
+    return Number.isFinite(n) && n > 0 ? n : null;
+  } catch {
+    return null;
+  }
+}
+
+async function coingeckoNativePrice(symbol: string): Promise<number | null> {
+  const id = COINGECKO_NATIVE[symbol.toUpperCase()];
+  if (!id) return null;
+  try {
+    const resp = await fetch(`https://api.coingecko.com/api/v3/simple/price?ids=${id}&vs_currencies=usd`, { signal: AbortSignal.timeout(5_000) });
+    if (!resp.ok) return null;
+    const j = (await resp.json()) as Record<string, { usd?: number }>;
+    const n = j[id]?.usd;
+    return typeof n === "number" && n > 0 ? n : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function priceBySymbol(symbol: string): Promise<number | null> {
   const k = `sym:${symbol}`;
   const cached = cacheGet(k);
   if (cached !== undefined) return cached;
+  const viaProvider = (await ankrNativePrice(symbol)) ?? (await alchemyPriceBySymbol(symbol)) ?? (await coingeckoNativePrice(symbol));
+  cachePut(k, viaProvider);
+  return viaProvider;
+}
+
+async function alchemyPriceBySymbol(symbol: string): Promise<number | null> {
   try {
     const apiKey = await getKey();
     const resp = await fetch(`https://api.g.alchemy.com/prices/v1/${apiKey}/tokens/by-symbol?symbols=${encodeURIComponent(symbol)}`);
-    if (!resp.ok) {
-      // Cache the miss too so we don't hammer on rate-limit responses.
-      cachePut(k, null);
-      return null;
-    }
+    if (!resp.ok) return null;
     const j = (await resp.json()) as PricesResp;
-    const usd = extractUsd(j);
-    cachePut(k, usd);
-    return usd;
+    return extractUsd(j);
   } catch {
-    cachePut(k, null);
     return null;
   }
 }
@@ -72,6 +108,25 @@ export async function priceByAddress(chainId: number, address: string): Promise<
 const MAX_BATCH = 25;
 export async function priceByAddressBatch(chainId: number, addresses: string[]): Promise<Map<string, number | null>> {
   const result = new Map<string, number | null>();
+  const ankrChain = await hasAnkrAdvanced(chainId);
+  if (ankrChain) {
+    const uniq = [...new Set(addresses.map((a) => a.toLowerCase()))];
+    await Promise.all(uniq.map(async (lc) => {
+      const cached = cacheGet(`${chainId}:${lc}`);
+      if (cached !== undefined) { result.set(lc, cached); return; }
+      try {
+        const r = await ankrAdvanced<{ usdPrice?: string }>("ankr_getTokenPrice", { blockchain: ankrChain, contractAddress: lc });
+        const n = Number(r.usdPrice);
+        const usd = Number.isFinite(n) && n > 0 ? n : null;
+        cachePut(`${chainId}:${lc}`, usd);
+        result.set(lc, usd);
+      } catch {
+        cachePut(`${chainId}:${lc}`, null);
+        result.set(lc, null);
+      }
+    }));
+    return result;
+  }
   const chain = getKnownChain(chainId);
   if (!chain?.alchemyNetwork) {
     for (const a of addresses) result.set(a.toLowerCase(), null);

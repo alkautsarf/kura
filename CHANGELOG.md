@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-06
+
+### Added
+- `kura rpc`: runtime RPC routing stored in `~/.kura/rpc.toml`. `kura rpc provider <auto|ankr|alchemy>` picks the provider, `kura rpc set <chainId> <url|keychain:service[:account]>` overrides one chain (URLs may use `${ANKR}` / `${ALCHEMY}` placeholders, or point at a URL kept in the keychain), `kura rpc unset <chainId>` removes it, and `kura rpc` lists the URL every chain resolves to with keys redacted. The daemon re-reads the file when it changes, so swapping an RPC needs no release or restart (the portfolio view refreshes within its 15 s cache).
+- Ankr as the primary data provider when `dev.rpc.ankr` is in the keychain: RPC for Ethereum, Base, Arbitrum, BSC, Monad, Sepolia and Monad Testnet, plus the Ankr Advanced API for token balances, metadata and USD prices in one call. `onlyWhitelisted` filters airdrop spam, which had resurfaced after Alchemy retired its spam-contract list.
+- CoinGecko as a keyless fallback for native coin prices Ankr does not cover (MON, 0G).
+
+### Changed
+- Alchemy is now the fallback, not a requirement. kura keeps working when the Alchemy key is missing or over its monthly quota (it hit "Monthly capacity limit exceeded" on all chains on Dec 6 2026, which left every balance blank).
+- One shared provider-key cache. A missing key is retried after 60 s, and editing `rpc.toml` clears the cache, so adding or rotating a key needs no daemon restart.
+- A per-chain override that cannot be resolved now fails loudly instead of quietly falling back to a public RPC, so a private send-RPC is never bypassed. A chain with no Ankr route and no Alchemy key reports that, rather than calling a malformed URL.
+
+### Removed
+- `resolveRpcUrl` in `core/chains.ts`, superseded by `resolveChainRpcUrl` in `core/providers.ts`.
+
 ## [0.1.24] - 2026-07-16
 
 ### Fixed
@@ -70,6 +85,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `encodeErc20Transfer(to, amount)` extracted to `core/decode-tx.ts`; CLI and TUI now share one ERC20 transfer encoder.
 - `DEFAULT_HOT_CAPABILITIES` constant + `mergeChains(hot)` helper added to `core/chains.ts` so CLI and TUI add flows can't drift on capability defaults.
 
+[0.2.0]: https://github.com/alkautsarf/kura/releases/tag/v0.2.0
 [0.1.24]: https://github.com/alkautsarf/kura/releases/tag/v0.1.24
 [0.1.23]: https://github.com/alkautsarf/kura/releases/tag/v0.1.23
 [0.1.22]: https://github.com/alkautsarf/kura/releases/tag/v0.1.22

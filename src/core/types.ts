@@ -20,6 +20,10 @@ export interface KuraChainConfig {
   capabilities: ChainCapabilities;
   hyperSyncUrl?: string;
   alchemyNetwork?: string;
+  /** Ankr chain slug for rpc.ankr.com/<slug>/<key>. */
+  ankrChain?: string;
+  /** Ankr Advanced API blockchain name (token balances + prices), when supported. */
+  ankrAdvanced?: string;
   testnet?: boolean;
 }
 

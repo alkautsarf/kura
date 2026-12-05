@@ -44,6 +44,7 @@ kura audit -n 20      # off-chain event log
 kura watch            # live SSE stream of daemon events
 kura wallet list      # manage wallets (also: add | use | remove | show | migrate)
 kura chain list       # manage chains (also: add <id> <rpc> | remove | show)
+kura rpc              # RPC routing: provider + per-chain overrides (also: provider | set | unset)
 kura install-shim     # (re)install the qutebrowser userscript
 kura reset            # clear a stuck popup pipeline (add --hard to restart the daemon too)
 ```
@@ -100,9 +101,31 @@ network_mode = "mainnet"      # "mainnet" or "testnet" — drives TUI tab cycle
 ```
 
 API keys live in macOS Keychain (set during `kura init`):
-- `dev.api.alchemy / api-key` — RPC
+- `dev.rpc.ankr / rpc-url`: primary RPC + token balances and prices (Ankr premium URL; the key is read from it)
+- `dev.api.alchemy / api-key`: fallback RPC and prices
 - `dev.api.envio / hypersync-token` — history
 - `dev.api.tenderly / access-key` — simulation
+
+### RPC routing (`~/.kura/rpc.toml`)
+
+Which RPC each chain uses is decided at runtime, so changing it needs no release or restart. The daemon re-reads the file when it changes.
+
+```toml
+provider = "auto"   # auto = Ankr where it serves the chain, else Alchemy | ankr | alchemy
+
+[overrides]
+"8453" = "https://rpc.ankr.com/base/${ANKR}"        # ${ANKR} / ${ALCHEMY} expand to keychain keys
+"1"    = "keychain:dev.rpc.quicknode:rpc-url"        # or a whole URL stored in the keychain
+```
+
+```sh
+kura rpc                                  # show every chain's resolved URL (keys redacted)
+kura rpc provider ankr
+kura rpc set 1 https://my-node.example/abc
+kura rpc unset 1
+```
+
+An override that cannot be resolved (missing keychain item, missing key) is an error, never a silent fallback to a public RPC.
 
 ## qutebrowser integration
 

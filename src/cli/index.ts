@@ -15,7 +15,7 @@ export async function run(argv: string[]): Promise<void> {
   // `reset` skips the upfront daemon check because the command itself decides
   // what to do when daemon is unreachable (soft reset surfaces the error and
   // suggests --hard; --hard restarts via launchctl regardless).
-  const NO_DAEMON_NEEDED = new Set(["init", "daemon", "popup", "proxy", "wallet", "chain", "reset"]);
+  const NO_DAEMON_NEEDED = new Set(["init", "daemon", "popup", "proxy", "wallet", "chain", "reset", "rpc"]);
   if (!NO_DAEMON_NEEDED.has(cmd)) {
     const ok = await checkDaemon();
     if (!ok) {
@@ -103,6 +103,11 @@ export async function run(argv: string[]): Promise<void> {
         const args = mri<any>(rest, { boolean: ["yes"], alias: { y: "yes" } });
         const { run } = await import("./commands/chain.ts");
         return await run({ _: args._, yes: args.yes });
+      }
+      case "rpc": {
+        const args = mri<any>(rest);
+        const { run } = await import("./commands/rpc.ts");
+        return await run({ _: args._ });
       }
       case "reset": {
         const args = mri<any>(rest, { boolean: ["hard"] });

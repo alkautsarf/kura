@@ -1,12 +1,13 @@
 import type { Address, PortfolioToken } from "./types.ts";
 import { getKnownChain } from "./chains.ts";
 import { getClient } from "./rpc.ts";
-import { readAlchemyKey } from "./keychain.ts";
+import { ankrAdvanced, hasAnkrAdvanced, getAlchemyKeyOrNull } from "./providers.ts";
+import { primePrice } from "./prices.ts";
 
-let alchemyKey: string | null = null;
 async function getKey(): Promise<string> {
-  if (!alchemyKey) alchemyKey = await readAlchemyKey();
-  return alchemyKey;
+  const key = await getAlchemyKeyOrNull();
+  if (!key) throw new Error("no Alchemy key in keychain");
+  return key;
 }
 
 interface AlchemyBalance {
@@ -75,7 +76,48 @@ export async function nativeBalance(chainId: number, address: Address): Promise<
 
 const MAX_TOKENS_WITH_METADATA = 30;
 
+interface AnkrAsset {
+  tokenType: string;
+  contractAddress?: string;
+  tokenSymbol?: string;
+  tokenDecimals?: number;
+  balanceRawInteger?: string;
+  tokenPrice?: string;
+}
+
+// Ankr Advanced API: balances, metadata and USD prices in one call.
+// onlyWhitelisted drops airdrop spam (replaces the retired Alchemy spam list).
+async function ankrTokenBalances(blockchain: string, chainId: number, address: Address): Promise<PortfolioToken[]> {
+  const res = await ankrAdvanced<{ assets: AnkrAsset[] }>("ankr_getAccountBalance", {
+    walletAddress: address,
+    blockchain: [blockchain],
+    onlyWhitelisted: true,
+  });
+  const out: PortfolioToken[] = [];
+  for (const a of res.assets ?? []) {
+    if (a.tokenType === "NATIVE" || !a.contractAddress || !a.balanceRawInteger) continue;
+    if (BigInt(a.balanceRawInteger) === 0n) continue;
+    const price = a.tokenPrice ? Number(a.tokenPrice) : NaN;
+    if (Number.isFinite(price) && price > 0) primePrice(chainId, a.contractAddress, price);
+    out.push({
+      token: a.contractAddress as Address,
+      symbol: a.tokenSymbol ?? "?",
+      decimals: a.tokenDecimals ?? 18,
+      balance: BigInt(a.balanceRawInteger).toString(),
+    });
+  }
+  return out;
+}
+
 export async function tokenBalances(chainId: number, address: Address): Promise<PortfolioToken[]> {
+  const ankrChain = await hasAnkrAdvanced(chainId);
+  if (ankrChain) {
+    try {
+      return await ankrTokenBalances(ankrChain, chainId, address);
+    } catch {
+      // fall through to Alchemy
+    }
+  }
   if (!hasAlchemy(chainId)) return [];
   const result = await alchemyRpc<{ tokenBalances: AlchemyBalance[] }>(chainId, "alchemy_getTokenBalances", [address, "erc20"]);
   const nonZero = result.tokenBalances.filter((b) => b.tokenBalance && BigInt(b.tokenBalance) > 0n);
