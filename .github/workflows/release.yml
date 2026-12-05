@@ -13,7 +13,7 @@ jobs:
     strategy:
       matrix:
         include:
-          - os: macos-14
+          - os: macos-15
             target: darwin-arm64
           - os: ubuntu-latest
             target: linux-x64
@@ -41,7 +41,7 @@ jobs:
           codesign --remove-signature kura-${{ matrix.target }} || true
           codesign --force --sign - kura-${{ matrix.target }}
 
-      # Build the Swift Touch ID signer alongside kura on macOS. macos-14 runners
+      # Build the Swift Touch ID signer alongside kura on macOS. macos-15 runners
       # ship Swift pre-installed. LAContext is Apple-only, so this step skips on
       # Linux. The brew formula installs both binaries to /opt/homebrew/bin so
       # findSignerBinary() in src/core/keychain.ts resolves it from any cwd.
