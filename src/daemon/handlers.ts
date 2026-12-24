@@ -1,5 +1,5 @@
 import pkg from "../../package.json" with { type: "json" };
-import type { Address, PendingRequest, RequestKind } from "../core/types.ts";
+import type { Address, PendingRequest, RequestKind, SigningWallet, SimulationResult } from "../core/types.ts";
 import {
   getConfig,
   listSessions,
@@ -10,20 +10,20 @@ import {
   getWallet,
 } from "../core/config.ts";
 import { loadAllChains, getKnownChain, reloadHotChains } from "../core/chains.ts";
-import { decide, enqueue, enrich, get, list as listPending, reset as resetPending } from "./requests.ts";
+import { claim, decide, enqueue, enrich, get, list as listPending, reset as resetPending, withdraw, type Decision } from "./requests.ts";
 import { recentEvents, sseStream, subscribe } from "./events.ts";
 import { readAudit, logAudit } from "../core/audit-log.ts";
 import { buildPortfolio, buildPortfolioAll } from "../core/portfolio.ts";
 import { fetchActivity, archiveHead } from "../core/history.ts";
 import { decodeCalldata } from "../core/decode.ts";
-import { describeTx, type SemanticTx } from "../core/decode-tx.ts";
+import { describeTx, sentAlong, type SemanticTx } from "../core/decode-tx.ts";
 import { simulate } from "../core/sim.ts";
 import { fmtCompact } from "../core/format-amount.ts";
 import { resolve as resolveName } from "../core/resolve.ts";
 import { tokenSecurity, addressSecurity } from "../core/goplus.ts";
 import { getClient } from "../core/rpc.ts";
 import { assess } from "../core/risk/index.ts";
-import { signAndSend, signPersonalMessage, signTypedDataV4 } from "../core/signer.ts";
+import { signAndSend, signPersonalMessage, signTypedDataV4, type SignGuard } from "../core/signer.ts";
 
 export type JsonHandler = (req: Request, url: URL) => Promise<Response> | Response;
 
@@ -111,6 +111,7 @@ export const handleConnectionsRevoke: JsonHandler = async (req) => {
   const origin = url.searchParams.get("origin");
   if (!origin) return badRequest("origin required");
   await removeSession(origin);
+  await withdrawMoved();
   // `source` is the key readAudit and `kura audit --source` filter on, so it has
   // to match the shim:<origin> form that request_resolved uses, or the
   // grant-lifecycle records drop out of exactly the query that looks for them.
@@ -145,6 +146,7 @@ export const handleSessionGet: JsonHandler = async (_req, url) => {
   // must re-approve against the address the popup will actually show.
   if (wallet.address.toLowerCase() !== session.address.toLowerCase()) {
     await removeSession(origin);
+    await withdrawMoved();
     void logAudit("dapp_revoked", {
       origin,
       source: `shim:${origin}`,
@@ -177,6 +179,9 @@ export const handleSessionChain: JsonHandler = async (req) => {
   if (!origin || !Number.isFinite(chainId) || chainId <= 0) {
     return badRequest("origin and chainId required");
   }
+  if ((req.headers.get("origin") ?? origin) !== origin) {
+    return json({ error: "a page can only ask for its own origin" }, { status: 403 });
+  }
   // `known` is reported separately from `persisted` because the shim has to act
   // on them differently: an unknown chain must surface EIP-3085 4902 to the
   // dapp, whereas a known chain with no grant yet is a perfectly good in-page
@@ -202,6 +207,7 @@ export const handleRequestsList: JsonHandler = async () => {
   return json({
     pending: listPending().map((e) => ({
       request: e.request,
+      approved: e.resolved,
       simulation: e.simulation,
       risk: e.risk,
       semantic: e.semantic,
@@ -216,6 +222,7 @@ export const handleRequestGet: JsonHandler = async (_req, url) => {
   if (!entry) return notFound();
   return json({
     request: entry.request,
+    approved: entry.resolved,
     simulation: entry.simulation,
     risk: entry.risk,
     semantic: entry.semantic,
@@ -238,6 +245,23 @@ interface IncomingRequest {
   };
 }
 
+// A browser puts the page's origin on every request a page makes, and the page
+// can neither change nor drop it. kura's own command line and window send none.
+// So a request that carries one speaks for exactly that origin, and a page
+// without a name of its own ("null") speaks for none.
+function speaksForItself(req: Request, body: IncomingRequest): boolean {
+  const page = req.headers.get("origin");
+  return page === null || (validOrigin(page) !== null && body.source === `shim:${page}` && (body.origin ?? page) === page);
+}
+
+// A wallet named in the payload counts only when kura's own command line or
+// window sent it. The payload of a dapp request is the page's own object, and
+// which wallet signs is the user's choice, not the page's.
+function chosenWallet(body: Pick<IncomingRequest, "source" | "payload">): string | undefined {
+  if (!body.source.startsWith("cli:") && !body.source.startsWith("tui:")) return undefined;
+  return (body.payload as { walletName?: string }).walletName;
+}
+
 // The grant pins the wallet an origin was connected with. Signing has to honour
 // that pin rather than the current global default: the user can change the TUI
 // default at any moment, while the dapp is still displaying (and building
@@ -247,17 +271,36 @@ interface IncomingRequest {
 // `connect` deliberately does NOT use this: connect is what establishes the pin,
 // so it takes the default (or an explicit choice), and wallet_requestPermissions
 // is how a user re-points an origin at a different wallet.
-async function walletForSigning(body: IncomingRequest): Promise<string> {
-  const explicit = (body.payload as { walletName?: string }).walletName;
-  if (explicit) return explicit;
-  const origin = validOrigin(body.origin ?? sourceToOrigin(body.source));
-  if (origin) {
-    const sessions = await listSessions();
-    const session = sessions[origin];
-    if (session) return session.walletName;
+//
+// Null when the grant is for an address its wallet no longer has.
+async function walletForSigning(request: PendingRequest): Promise<SigningWallet | null> {
+  const body = request as PendingRequest & Pick<IncomingRequest, "payload">;
+  const explicit = chosenWallet(body);
+  const origin = explicit ? null : validOrigin((body.payload.origin as string | undefined) ?? sourceToOrigin(body.source));
+  const session = origin ? (await listSessions())[origin] : undefined;
+  const name = explicit ?? session?.walletName ?? (await getConfig()).defaultWallet;
+  const address = (await getWallet(name))?.address;
+  if (session && session.address.toLowerCase() !== address?.toLowerCase()) return null;
+  return { name, address, granted: !!session };
+}
+
+const WALLET_CHANGED = "the wallet of this site changed, ask again";
+
+// A request belongs to the wallet it arrived for: that is the one the popup
+// names and whose balances it predicts. When the grant or the default has moved
+// on since, neither the old nor the new wallet signs it.
+async function keepsWallet(request: PendingRequest): Promise<boolean> {
+  const then = request.wallet;
+  if (!then) return true;
+  const now = await walletForSigning(request);
+  return !!now && now.name === then.name && now.address === then.address && (now.granted || !then.granted);
+}
+
+// After a grant was replaced or removed.
+async function withdrawMoved(): Promise<void> {
+  for (const { request } of listPending()) {
+    if (!(await keepsWallet(request))) withdraw(request.id, WALLET_CHANGED);
   }
-  const cfg = await getConfig();
-  return cfg.defaultWallet;
 }
 
 export const handleRequestsCreate: JsonHandler = async (req) => {
@@ -271,6 +314,10 @@ export const handleRequestsCreate: JsonHandler = async (req) => {
   if (!body.kind || !body.chainId || !body.source) {
     return badRequest("kind, chainId, source required");
   }
+  body.payload ??= {};
+  if (!speaksForItself(req, body)) {
+    return json({ error: "a page can only ask for its own origin" }, { status: 403 });
+  }
   if (!(await knownChain(body.chainId))) {
     return badRequest(`unknown chain ${body.chainId}`);
   }
@@ -279,9 +326,16 @@ export const handleRequestsCreate: JsonHandler = async (req) => {
     kind: body.kind,
     chainId: body.chainId,
     source: body.source,
-    payload: { ...body.payload, origin: body.origin },
+    payload: { ...body.payload, origin: body.origin ?? sourceToOrigin(body.source) },
     createdAt: Date.now(),
   };
+  if (body.kind !== "connect" && body.kind !== "switch_chain") {
+    const wallet = await walletForSigning(pending);
+    if (!wallet) return json({ decision: "reject", error: WALLET_CHANGED });
+    pending.wallet = wallet;
+  }
+  // Nobody is waiting for the answer any more, so there is nothing to ask.
+  if (req.signal.aborted) return json({ decision: "reject", error: "caller went away" });
   // Spawn the popup IMMEDIATELY (empty meta) so the user sees something within
   // ~500ms. Enrichment runs in the background and pushes results in stages so
   // each piece appears as soon as it's ready instead of waiting for the slowest:
@@ -290,8 +344,12 @@ export const handleRequestsCreate: JsonHandler = async (req) => {
   //   3) risk (depends on sim for sim-failure rule, so chained after sim)
   // The popup polls /requests/:id and re-renders as each enrich() lands.
   const enqueuePromise = enqueue(pending);
+  // The caller going away (tab closed, ctrl-c, a crash) takes its request back.
+  req.signal.addEventListener("abort", () => withdraw(pending.id, "caller went away"), { once: true });
   const isWrite = body.kind === "eth_sendTransaction" || body.kind === "batch";
-  const from = body.payload.from ?? ("0x0000000000000000000000000000000000000000" as Address);
+  // The balances the popup predicts are those of the wallet that signs, whatever
+  // `from` the caller wrote.
+  const from = pending.wallet?.address ?? body.payload.from ?? ("0x0000000000000000000000000000000000000000" as Address);
   const to = body.payload.to ?? null;
   const data = body.payload.data ?? "0x";
   const value = body.payload.value ?? "0";
@@ -332,14 +390,48 @@ export const handleRequestsCreate: JsonHandler = async (req) => {
     console.warn(`[daemon] preprocess failed for ${pending.id.slice(0, 8)}: ${(err as Error).message}`);
   });
   const result = await enqueuePromise;
+  if (result.decision !== "approve") return json(result);
+  const signal = get(pending.id)?.withdrawn.signal;
+  if (!signal) return json({ decision: "reject", error: "request withdrawn" });
+  // Until it is signed the request can still be taken back. The caller hears
+  // about that at once, not when the simulation or Touch ID is through.
+  const withdrawn = new Promise<Response>((resolve) => {
+    signal.addEventListener("abort", () => resolve(json({ decision: "reject", error: (signal.reason as Error).message })), { once: true });
+  });
+  // Asked twice: before Touch ID comes up, and right before the signature.
+  const kept = async () => {
+    if (await keepsWallet(pending)) return true;
+    withdraw(pending.id, WALLET_CHANGED);
+    return false;
+  };
+  const guard = { signal, claim: async () => (await kept()) && claim(pending.id) };
+  const answer = async () => ((await kept()) ? fulfil(body, result, pending.wallet?.name ?? "", preprocessPromise, guard) : withdrawn);
+  try {
+    return await Promise.race([withdrawn, answer()]);
+  } finally {
+    claim(pending.id);
+  }
+};
+
+// Does what the user approved.
+async function fulfil(
+  body: IncomingRequest,
+  result: { decision: Decision },
+  walletName: string,
+  preprocessPromise: Promise<{ simulation?: SimulationResult; semantic?: SemanticTx }>,
+  guard: SignGuard,
+): Promise<Response> {
   if (result.decision === "approve" && body.kind === "eth_sendTransaction") {
     try {
-      const walletName = await walletForSigning(body);
       // Wait for preprocess so we have the human-readable description for the
       // Touch ID prompt. Typically preprocess completes well before the user
       // approves, so this is a no-op await.
       const meta = await preprocessPromise;
-      const description = enrichedDescription(meta.semantic, meta.simulation);
+      const { text: action, coin } = enrichedDescription(meta.semantic, meta.simulation);
+      const along = coin !== undefined && coin === weiOf(body.payload.value)
+        ? undefined
+        : sentAlong(meta.semantic, body.payload.value, getKnownChain(body.chainId)?.symbol ?? "ETH");
+      const description = action && along ? `${action}, ${along}` : action;
       const { txHash } = await signAndSend({
         walletName,
         chainId: body.chainId,
@@ -348,7 +440,7 @@ export const handleRequestsCreate: JsonHandler = async (req) => {
         value: body.payload.value,
         gas: body.payload.gas,
         description,
-      });
+      }, guard);
       return json({ ...result, txHash });
     } catch (err) {
       const msg = (err as Error).message;
@@ -358,8 +450,10 @@ export const handleRequestsCreate: JsonHandler = async (req) => {
   }
   if (result.decision === "approve" && body.kind === "connect") {
     const cfg = await getConfig();
-    const walletName = (body.payload as { walletName?: string }).walletName ?? cfg.defaultWallet;
-    const w = await getWallet(walletName);
+    const connected = chosenWallet(body) ?? cfg.defaultWallet;
+    const w = await getWallet(connected);
+    // Taken back in the meantime: leave no grant behind.
+    if (!(await guard.claim())) return json({ decision: "reject", error: "request withdrawn" });
     // Persist the grant so eth_accounts survives a page reload. Without this
     // the dapp's provider comes back with [] and wagmi/EIP-1193 reconnect
     // silently fails, leaving dapps that persist their own auth state (Privy)
@@ -368,11 +462,12 @@ export const handleRequestsCreate: JsonHandler = async (req) => {
     if (w?.address && origin) {
       try {
         await upsertSession(origin, {
-          walletName,
+          walletName: connected,
           address: w.address,
           chainId: body.chainId,
           connectedAt: Date.now(),
         });
+        await withdrawMoved();
       } catch (err) {
         // The user approved this connect and the audit log already records it.
         // A failed write must not be reported back to the dapp as a rejection:
@@ -382,7 +477,7 @@ export const handleRequestsCreate: JsonHandler = async (req) => {
       void logAudit("dapp_connected", {
         origin,
         source: body.source,
-        walletName,
+        walletName: connected,
         address: w.address,
         chainId: body.chainId,
       }).catch(() => {});
@@ -391,11 +486,10 @@ export const handleRequestsCreate: JsonHandler = async (req) => {
   }
   if (result.decision === "approve" && body.kind === "personal_sign") {
     try {
-      const walletName = await walletForSigning(body);
       const params = (body.payload as { params?: unknown[] }).params ?? [];
-      const msgHex = params[0] as `0x${string}` | undefined;
-      if (!msgHex) return json({ decision: "approve" as const, error: "no message" });
-      const { signature } = await signPersonalMessage(walletName, msgHex);
+      const message = params[0];
+      if (!message || typeof message !== "string") return json({ decision: "approve" as const, error: "no message" });
+      const { signature } = await signPersonalMessage(walletName, message, guard);
       return json({ ...result, signature });
     } catch (err) {
       const msg = (err as Error).message;
@@ -405,11 +499,10 @@ export const handleRequestsCreate: JsonHandler = async (req) => {
   }
   if (result.decision === "approve" && body.kind === "eth_signTypedData_v4") {
     try {
-      const walletName = await walletForSigning(body);
       const params = (body.payload as { params?: unknown[] }).params ?? [];
       const j = params[1];
       const jsonStr = typeof j === "string" ? j : JSON.stringify(j);
-      const { signature } = await signTypedDataV4(walletName, jsonStr);
+      const { signature } = await signTypedDataV4(walletName, jsonStr, body.chainId, guard);
       return json({ ...result, signature });
     } catch (err) {
       const msg = (err as Error).message;
@@ -418,7 +511,7 @@ export const handleRequestsCreate: JsonHandler = async (req) => {
     }
   }
   return json(result);
-};
+}
 
 // Compose a Touch ID reason that's specific even for opaque router calls.
 // `describeTx` produces "Swap via Uniswap V4 Universal Router" because it
@@ -428,9 +521,9 @@ export const handleRequestsCreate: JsonHandler = async (req) => {
 // Touch ID prompt.
 function enrichedDescription(
   semantic: SemanticTx | undefined,
-  simulation: import("../core/types.ts").SimulationResult | undefined,
-): string | undefined {
-  if (!semantic) return undefined;
+  simulation: SimulationResult | undefined,
+): { text?: string; coin?: bigint } {
+  if (!semantic) return {};
   // For decoders that already know amounts (approve/transfer/swapExact*), the
   // existing description is already specific.
   if (
@@ -443,17 +536,28 @@ function enrichedDescription(
     semantic.kind === "withdraw" ||
     semantic.kind === "native_send"
   ) {
-    return semantic.description;
+    return { text: semantic.description };
   }
   // For execute/multicall/contract on routers, infer amounts from sim diffs.
   if (!simulation?.ok || !simulation.diffs || simulation.diffs.length < 2) {
-    return semantic.description;
+    return { text: semantic.description };
   }
   const out = simulation.diffs.find((d) => d.delta.startsWith("-"));
   const inn = simulation.diffs.find((d) => !d.delta.startsWith("-") && d.delta !== "0");
-  if (!out || !inn) return semantic.description;
+  if (!out || !inn) return { text: semantic.description };
   const venue = semantic.contract?.label ? ` on ${semantic.contract.label}` : "";
-  return `Swap ${fmtCompact(out.delta, out.decimals)} ${out.symbol} for ~${fmtCompact(inn.delta, inn.decimals)} ${inn.symbol}${venue}`;
+  return {
+    text: `Swap ${fmtCompact(out.delta.slice(1), out.decimals)} ${out.symbol} for ~${fmtCompact(inn.delta, inn.decimals)} ${inn.symbol}${venue}`,
+    coin: out.token === "native" ? -(weiOf(out.delta) ?? 0n) : undefined,
+  };
+}
+
+function weiOf(value: unknown): bigint | undefined {
+  try {
+    return BigInt((value || 0) as string);
+  } catch {
+    return undefined;
+  }
 }
 
 function mapRiskKind(kind: RequestKind, data: `0x${string}`): "send" | "swap" | "approve" | "connect" | "sign" | "switch_chain" | "batch" | "other" {

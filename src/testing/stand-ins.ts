@@ -1,0 +1,278 @@
+// Loaded before every test (bunfig.toml). Gives kura a home folder of its own,
+// throwaway keys, and stand-ins for Touch ID, the terminal, the keychain and the
+// chain. Nothing a test does can reach the real wallet, the screen or the
+// network: a program or an address that is not listed here fails.
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, join } from "node:path";
+import { afterAll } from "bun:test";
+import { encodeAbiParameters, keccak256, type Hex } from "viem";
+import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
+
+export const home = mkdtempSync(join(tmpdir(), "kura-test-"));
+afterAll(() => rmSync(home, { recursive: true, force: true }));
+process.env.KURA_HOME = home;
+process.env.KURA_SIGNER = join(home, "signer");
+for (const name of ["TMUX", "KURA_NO_TLS", "KURA_POPUP_PANE", "KURA_TERM_APP", "TENDERLY_USER", "TENDERLY_ACCOUNT", "TENDERLY_PROJECT"]) {
+  delete process.env[name];
+}
+
+// --- wallets ---------------------------------------------------------------
+
+const keys = { main: generatePrivateKey(), second: generatePrivateKey() };
+export const wallets = {
+  main: privateKeyToAccount(keys.main),
+  second: privateKeyToAccount(keys.second),
+};
+export const SITE = "https://dapp.example";
+
+mkdirSync(join(home, "keys"));
+for (const [name, key] of Object.entries(keys)) writeFileSync(join(home, "keys", name), key);
+
+export function writeState(sessions: Record<string, unknown> = {}): void {
+  const profile = (name: "main" | "second") => ({ name, address: wallets[name].address, createdAt: "", watchOnly: false, source: "generated" });
+  writeFileSync(join(home, "state.json"), JSON.stringify({ wallets: { main: profile("main"), second: profile("second") }, sessions, lastUpdated: "" }));
+}
+export function grant(name: "main" | "second"): Record<string, unknown> {
+  return { [SITE]: { walletName: name, address: wallets[name].address, chainId: 8453, connectedAt: 0 } };
+}
+writeState();
+
+function writeConfig(port: number): void {
+  writeFileSync(join(home, "config.toml"), `default_wallet = "main"\ndaemon_port = ${port}\ntenderly_account = "test"\ntenderly_project = "test"\n`);
+}
+writeConfig(0);
+
+// --- Touch ID --------------------------------------------------------------
+
+const touchLog = join(home, "touch.log");
+const touchHold = join(home, "touch.hold");
+const quoted = (path: string) => `'${path}'`;
+writeFileSync(process.env.KURA_SIGNER, `#!/bin/sh
+[ -f ${quoted(join(home, "keys"))}/"$2" ] || exit 3
+[ "$1" = has ] && exit 0
+echo "up $4" >> ${quoted(touchLog)}
+trap 'echo closed >> ${quoted(touchLog)}; exit 143' TERM
+while [ -f ${quoted(touchHold)} ]; do sleep 0.02; done
+echo touched >> ${quoted(touchLog)}
+cat ${quoted(join(home, "keys"))}/"$2"
+`);
+chmodSync(process.env.KURA_SIGNER, 0o755);
+
+export const touchId = {
+  hold: () => writeFileSync(touchHold, ""),
+  touch: () => rmSync(touchHold, { force: true }),
+  // What happened to the prompts so far: "up <reason>", "touched", "closed".
+  log: (): string[] => (existsSync(touchLog) ? readFileSync(touchLog, "utf8").trim().split("\n").filter(Boolean) : []),
+};
+
+// --- programs --------------------------------------------------------------
+
+interface FakePopup { id: string; close: () => void }
+export const terminal = {
+  popups: [] as FakePopup[],
+  raised: 0,
+  // Set to make the search for a tmux session wait.
+  sessionLookup: undefined as Promise<void> | undefined,
+};
+
+const realSpawn = Bun.spawn;
+function program(stdout: string, exited: Promise<number> = Promise.resolve(0)): unknown {
+  const text = (s: string) => new Response(s).body;
+  return { stdout: text(stdout), stderr: text(""), stdin: undefined, exited, kill: () => {} };
+}
+function fakeSpawn(options: { cmd: string[] }): unknown {
+  const [bin = "", ...args] = options.cmd;
+  if (bin === process.env.KURA_SIGNER || bin === "openssl") return realSpawn(options as never);
+  switch (basename(bin)) {
+    case "tmux": {
+      if (args[0] === "list-sessions") return program("test attached\n", (terminal.sessionLookup ?? Promise.resolve()).then(() => 0));
+      if (args[0] !== "display-popup") break;
+      const id = /popup ([0-9a-f-]{36})/.exec(args.at(-1)!)![1]!;
+      const exit = Promise.withResolvers<number>();
+      terminal.popups.push({ id, close: () => exit.resolve(0) });
+      return program("", exit.promise);
+    }
+    case "osascript":
+      terminal.raised += 1;
+      return program("");
+    case "security":
+      return args.includes("dev.api.tenderly")
+        ? program("test-key\n")
+        : { ...(program("", Promise.resolve(44)) as object), stderr: new Response("could not be found").body };
+  }
+  throw new Error(`no stand-in for ${options.cmd.join(" ")}`);
+}
+Bun.spawn = fakeSpawn as unknown as typeof Bun.spawn;
+
+// --- chain and web ---------------------------------------------------------
+
+// A place where a test can make the outside world wait.
+class Gate {
+  private wait: PromiseWithResolvers<void> | undefined;
+  private seen = Promise.withResolvers<void>();
+  hold(): void { this.wait = Promise.withResolvers(); this.seen = Promise.withResolvers(); }
+  open(): void { this.wait?.resolve(); this.wait = undefined; }
+  // Resolves once something waits here.
+  reached(): Promise<void> { return this.seen.promise; }
+  async pass(): Promise<void> { if (this.wait) { this.seen.resolve(); await this.wait.promise; } }
+}
+
+export const chain = {
+  sent: [] as Hex[],
+  nonce: new Gate(),
+  send: new Gate(),
+};
+// `reason` makes the simulation fail with it.
+// `swap` is what it shows to come in and to go out of the wallet that sends.
+export const simulation = {
+  gate: new Gate(),
+  from: [] as string[],
+  reason: undefined as string | undefined,
+  swap: undefined as { wei: bigint; token: string; amount: bigint } | undefined,
+};
+// A token whose symbol is many lines long.
+export const TALL_TOKEN = "0x00000000000000000000000000000000000000ee";
+
+// A token that does not answer.
+export const SILENT_TOKEN = "0x00000000000000000000000000000000000000ff";
+
+const string = (value: string) => encodeAbiParameters([{ type: "string" }], [value]);
+const uint = (value: bigint) => encodeAbiParameters([{ type: "uint256" }], [value]);
+
+async function rpc(chainId: number, method: string, params: any[]): Promise<unknown> {
+  switch (method) {
+    case "eth_chainId": return `0x${chainId.toString(16)}`;
+    case "eth_getTransactionCount": await chain.nonce.pass(); return "0x7";
+    case "eth_estimateGas": return "0x5208";
+    case "eth_maxPriorityFeePerGas": return "0x1";
+    case "eth_gasPrice": return "0x10";
+    case "eth_getBlockByNumber": return { number: "0x1", baseFeePerGas: "0x10", gasLimit: "0x1c9c380", timestamp: "0x1", transactions: [] };
+    // Every token has 6 decimals and carries its chain in the symbol.
+    case "eth_call": if (params[0].to === SILENT_TOKEN) return undefined; return params[0].data === "0x95d89b41" ? string(params[0].to === TALL_TOKEN ? `TALL${"\n".repeat(80)}` : `USD${chainId}`) : params[0].data === "0x313ce567" ? uint(6n) : "0x";
+    case "eth_sendRawTransaction": {
+      chain.sent.push(params[0]);
+      await chain.send.pass();
+      return keccak256(params[0]);
+    }
+  }
+  return undefined;
+}
+
+const realFetch = globalThis.fetch;
+globalThis.fetch = (async (input: Request | string | URL, init?: RequestInit) => {
+  const url = new URL(input instanceof Request ? input.url : input);
+  if (url.hostname === "127.0.0.1") return realFetch(input, init);
+  if (url.hostname === "chain.test") {
+    const call = JSON.parse(String(init?.body)) as { id: number; method: string; params: any[] };
+    const result = await rpc(Number(url.pathname.slice(1)), call.method, call.params);
+    return Response.json(result === undefined
+      ? { jsonrpc: "2.0", id: call.id, error: { code: -32601, message: `no stand-in for ${call.method}` } }
+      : { jsonrpc: "2.0", id: call.id, result });
+  }
+  if (url.hostname === "api.tenderly.co") {
+    const from = JSON.parse(String(init?.body)).from as string;
+    simulation.from.push(from);
+    await simulation.gate.pass();
+    const ok = simulation.reason === undefined, { swap } = simulation;
+    const topic = (address: string) => `0x${address.slice(2).toLowerCase().padStart(64, "0")}`;
+    const transaction_info = swap && {
+      balance_diff: [{ address: from, original: swap.wei.toString(), dirty: "0" }],
+      logs: [{ raw: { address: swap.token, topics: ["0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef", topic(TALL_TOKEN), topic(from)], data: uint(swap.amount) } }],
+    };
+    return Response.json({ transaction: { status: ok, gas_used: 21000, error_message: simulation.reason, transaction_info }, simulation: { status: ok } });
+  }
+  throw new Error(`no stand-in for ${url.hostname}`);
+}) as typeof fetch;
+writeFileSync(join(home, "rpc.toml"), `[overrides]\n"1" = "https://chain.test/1"\n"8453" = "https://chain.test/8453"\n`);
+
+// --- daemon ----------------------------------------------------------------
+
+export interface Answer { decision?: string; txHash?: Hex; signature?: Hex; accounts?: string[]; error?: string }
+
+let daemon: Promise<{ base: string; init: RequestInit }> | undefined;
+// The daemon's own server on a port the system picks, shared by all tests.
+export function startDaemon(): Promise<{ base: string; init: RequestInit }> {
+  daemon ??= (async () => {
+    const { start } = await import("../daemon/server.ts");
+    const { port, scheme, host } = await start();
+    writeConfig(port);
+    const secret = readFileSync(join(home, "secret"), "utf8").trim();
+    return { base: `${scheme}://${host}:${port}`, init: { headers: { "X-Kura-Key": secret }, tls: { rejectUnauthorized: false } } as RequestInit };
+  })();
+  return daemon;
+}
+
+// `page` is the origin a browser would put on the call.
+export async function call(path: string, body?: unknown, options: { signal?: AbortSignal; page?: string; method?: string } = {}): Promise<{ status: number; body: any }> {
+  const { base, init } = await startDaemon();
+  const resp = await fetch(base + path, {
+    ...init,
+    headers: { ...(init.headers as Record<string, string>), ...(options.page ? { Origin: options.page } : {}) },
+    signal: options.signal,
+    method: options.method ?? (body === undefined ? "GET" : "POST"),
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  return { status: resp.status, body: await resp.json() };
+}
+
+let made = 0;
+// Sends a request and waits until it is listed. `leave` hangs up, the way a
+// closed tab does.
+export async function ask(body: { kind: string; payload?: Record<string, unknown>; source?: string; chainId?: number }) {
+  const mark = `ask-${made++}`;
+  const caller = new AbortController();
+  const page = !body.source;
+  const answer: Promise<Answer> = call("/requests", {
+    chainId: 8453,
+    ...body,
+    source: body.source ?? `shim:${SITE}`,
+    origin: page ? SITE : undefined,
+    payload: { ...body.payload, testMark: mark },
+  }, { signal: caller.signal, page: page ? SITE : undefined }).then((r) => r.body, () => ({ error: "hung up" }));
+  let id = "";
+  await until(async () => {
+    const { pending } = (await call("/requests")).body as { pending: { request: { id: string; payload: { testMark?: string } } }[] };
+    id = pending.find((e) => e.request.payload.testMark === mark)?.request.id ?? "";
+    return id !== "";
+  });
+  return {
+    id,
+    answer,
+    leave: () => caller.abort(),
+    decide: async (decision: "approve" | "reject") => (await call(`/requests/${id}/decision`, { decision })).status,
+    listed: async () => (await call(`/requests/${id}`)).status === 200,
+  };
+}
+
+export async function until(check: () => boolean | Promise<boolean>, what = "condition"): Promise<void> {
+  const deadline = Date.now() + 4_000;
+  while (!(await check())) {
+    if (Date.now() > deadline) throw new Error(`${what} never came true`);
+    await Bun.sleep(5);
+  }
+}
+
+export function audit(): { type: string; payload: Record<string, unknown> }[] {
+  const path = join(home, "audit.jsonl");
+  return existsSync(path) ? readFileSync(path, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [];
+}
+
+// Back to a quiet daemon: nothing pending, no popup, no Touch ID, no memory.
+export async function settle(): Promise<void> {
+  for (const gate of [chain.nonce, chain.send, simulation.gate]) gate.open();
+  touchId.touch();
+  terminal.sessionLookup = undefined;
+  await call("/requests/reset", {});
+  for (const popup of terminal.popups.splice(0)) popup.close();
+  await Bun.sleep(30);
+  terminal.popups.length = 0;
+  terminal.raised = 0;
+  chain.sent.length = 0;
+  simulation.from.length = 0;
+  simulation.reason = undefined;
+  simulation.swap = undefined;
+  rmSync(touchLog, { force: true });
+  rmSync(join(home, "audit.jsonl"), { force: true });
+  writeState();
+}

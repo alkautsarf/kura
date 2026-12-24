@@ -125,11 +125,14 @@ function signerLock<T>(fn: () => Promise<T>): Promise<T> {
   return next;
 }
 
-async function runSigner(args: string[], stdin?: string): Promise<{ stdout: string; stderr: string; code: number }> {
+// `signal` closes a Touch ID prompt that is up, and skips one still in the queue.
+async function runSigner(args: string[], stdin?: string, signal?: AbortSignal): Promise<{ stdout: string; stderr: string; code: number }> {
   if (!signerBin) throw new KeychainError("kura-signer binary not found; build with `cd swift && swift build -c release`");
   return signerLock(async () => {
+    signal?.throwIfAborted();
     const proc = spawn({
       cmd: [signerBin, ...args],
+      signal,
       stdin: stdin ? "pipe" : "ignore",
       stdout: "pipe",
       stderr: "pipe",
@@ -172,12 +175,13 @@ export async function gateBiometryOrThrow(reason: string): Promise<void> {
   if (!ok) throw new Error("biometry cancelled");
 }
 
-export async function readWalletKey(name: string, reason?: string): Promise<string | null> {
+export async function readWalletKey(name: string, reason?: string, signal?: AbortSignal): Promise<string | null> {
+  signal?.throwIfAborted();
   if (signerBin) {
-    const has = await runSigner(["has", name]);
+    const has = await runSigner(["has", name], undefined, signal);
     if (has.code !== 0) return null;
     const args = reason ? ["get", name, "-m", reason] : ["get", name];
-    const { stdout, stderr, code } = await runSigner(args);
+    const { stdout, stderr, code } = await runSigner(args, undefined, signal);
     if (code === 2) {
       throw new KeychainError("biometry cancelled", code);
     }

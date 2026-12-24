@@ -1,8 +1,9 @@
-import { decodeFunctionData, encodeFunctionData, formatUnits, parseAbi, type Hex } from "viem";
+import { decodeFunctionData, encodeFunctionData, formatUnits, getTypesForEIP712Domain, parseAbi, type Hex } from "viem";
 import type { Address } from "./types.ts";
 import { getKnownChain } from "./chains.ts";
-import { getTokenMeta, getContractLabel, isMaxApproval } from "./token-meta.ts";
+import { getTokenMeta, getContractLabel, isMaxApproval, type TokenMeta } from "./token-meta.ts";
 import { lookupSignature } from "./decode.ts";
+import { shortName } from "./message.ts";
 import { fmtAddr } from "../cli/format.ts";
 
 export const COMMON_ABI = parseAbi([
@@ -71,6 +72,38 @@ export interface DescribeInput {
   value?: string;
 }
 
+// The chain's own coin that goes out with a call, in words. Undefined when none
+// does, or when the description already is about that amount.
+export function sentAlong(semantic: SemanticTx | undefined, value: unknown, symbol: string): string | undefined {
+  let wei: bigint;
+  try {
+    wei = BigInt((value || 0) as string);
+  } catch {
+    return "sends an amount that cannot be read";
+  }
+  if (wei === 0n) return undefined;
+  const named = [semantic?.token, semantic?.tokenIn].some((t) => t && !t.address && t.amountRaw === wei.toString());
+  return named ? undefined : `sends ${trimNum(formatUnits(wei, 18))} ${symbol} with this call`;
+}
+
+const UNKNOWN = "an unknown token";
+
+// An amount in words. How many decimals a token has is looked up; when that
+// fails, the bare number is said, never a guess that could be far too small.
+function amountOf(amount: bigint, meta: TokenMeta | null): string {
+  return meta ? `${trimNum(formatUnits(amount, meta.decimals))} ${meta.symbol}` : `${amount} base units of ${UNKNOWN}`;
+}
+
+function summary(address: Address, amount: bigint, meta: TokenMeta | null): TokenSummary {
+  return {
+    symbol: meta?.symbol ?? "?",
+    decimals: meta?.decimals ?? 0,
+    address,
+    amount: isMaxApproval(amount) ? "unlimited" : meta ? trimNum(formatUnits(amount, meta.decimals)) : amount.toString(),
+    amountRaw: amount.toString(),
+  };
+}
+
 export async function describeTx(input: DescribeInput): Promise<SemanticTx> {
   const data = (input.data ?? "0x") as Hex;
   const selector = (data.length >= 10 ? data.slice(0, 10) : "0x") as Hex;
@@ -115,7 +148,8 @@ export async function describeTx(input: DescribeInput): Promise<SemanticTx> {
   }
 
   // Unknown selector: try external sig lookup
-  const fnSignature = (await lookupSignature(selector).catch(() => null)) ?? undefined;
+  const found = await lookupSignature(selector).catch(() => null);
+  const fnSignature = found ? shortName(found, 200) : undefined;
   return {
     kind: "contract",
     description: contractLabel
@@ -140,18 +174,15 @@ async function fromDecoded(
     const spender = args[0] as Address;
     const amount = args[1] as bigint;
     const meta = await getTokenMeta(input.chainId, input.to!);
-    const symbol = meta?.symbol ?? "?";
-    const decimals = meta?.decimals ?? 18;
     const unlimited = isMaxApproval(amount);
-    const amountStr = unlimited ? "unlimited" : trimNum(formatUnits(amount, decimals));
     const spenderLabel = getContractLabel(input.chainId, spender) ?? undefined;
     return {
       kind: "approve",
-      description: `Approve ${amountStr} ${symbol} to ${spenderLabel ?? fmtAddr(spender, 4)}`,
+      description: `Approve ${unlimited ? `unlimited ${meta?.symbol ?? UNKNOWN}` : amountOf(amount, meta)} to ${spenderLabel ?? fmtAddr(spender, 4)}`,
       selector,
       fnSignature: "approve(address,uint256)",
       contract,
-      token: { symbol, decimals, address: input.to!, amount: amountStr, amountRaw: amount.toString() },
+      token: summary(input.to!, amount, meta),
       spender: { address: spender, label: spenderLabel },
       unlimited,
     };
@@ -161,16 +192,13 @@ async function fromDecoded(
     const to = args[0] as Address;
     const amount = args[1] as bigint;
     const meta = await getTokenMeta(input.chainId, input.to!);
-    const symbol = meta?.symbol ?? "?";
-    const decimals = meta?.decimals ?? 18;
-    const amountStr = trimNum(formatUnits(amount, decimals));
     return {
       kind: "transfer",
-      description: `Transfer ${amountStr} ${symbol} to ${fmtAddr(to, 4)}`,
+      description: `Transfer ${amountOf(amount, meta)} to ${fmtAddr(to, 4)}`,
       selector,
       fnSignature: "transfer(address,uint256)",
       contract,
-      token: { symbol, decimals, address: input.to!, amount: amountStr, amountRaw: amount.toString() },
+      token: summary(input.to!, amount, meta),
       recipient: { address: to },
     };
   }
@@ -180,16 +208,13 @@ async function fromDecoded(
     const to = args[1] as Address;
     const amount = args[2] as bigint;
     const meta = await getTokenMeta(input.chainId, input.to!);
-    const symbol = meta?.symbol ?? "?";
-    const decimals = meta?.decimals ?? 18;
-    const amountStr = trimNum(formatUnits(amount, decimals));
     return {
       kind: "transferFrom",
-      description: `Transfer ${amountStr} ${symbol} from ${fmtAddr(from, 4)} to ${fmtAddr(to, 4)}`,
+      description: `Transfer ${amountOf(amount, meta)} from ${fmtAddr(from, 4)} to ${fmtAddr(to, 4)}`,
       selector,
       fnSignature: "transferFrom(address,address,uint256)",
       contract,
-      token: { symbol, decimals, address: input.to!, amount: amountStr, amountRaw: amount.toString() },
+      token: summary(input.to!, amount, meta),
       recipient: { address: to },
     };
   }
@@ -205,18 +230,14 @@ async function fromDecoded(
         getTokenMeta(input.chainId, inAddr),
         getTokenMeta(input.chainId, outAddr),
       ]);
-      const inSym = inMeta?.symbol ?? "?";
-      const outSym = outMeta?.symbol ?? "?";
-      const inAmt = trimNum(formatUnits(amountIn, inMeta?.decimals ?? 18));
-      const outAmt = trimNum(formatUnits(amountOutMin, outMeta?.decimals ?? 18));
       return {
         kind: "swap",
-        description: `Swap ${inAmt} ${inSym} for at least ${outAmt} ${outSym}`,
+        description: `Swap ${amountOf(amountIn, inMeta)} for at least ${amountOf(amountOutMin, outMeta)}`,
         selector,
         fnSignature: `${fn}(uint256,uint256,address[],address,uint256)`,
         contract,
-        tokenIn: { symbol: inSym, decimals: inMeta?.decimals ?? 18, address: inAddr, amount: inAmt, amountRaw: amountIn.toString() },
-        tokenOut: { symbol: outSym, decimals: outMeta?.decimals ?? 18, address: outAddr, amount: outAmt, amountRaw: amountOutMin.toString() },
+        tokenIn: summary(inAddr, amountIn, inMeta),
+        tokenOut: summary(outAddr, amountOutMin, outMeta),
       };
     }
   }
@@ -230,17 +251,15 @@ async function fromDecoded(
       const outMeta = await getTokenMeta(input.chainId, outAddr);
       const chain = getKnownChain(input.chainId);
       const inSym = chain?.symbol ?? "ETH";
-      const outSym = outMeta?.symbol ?? "?";
       const inAmt = trimNum(formatUnits(valueWei, 18));
-      const outAmt = trimNum(formatUnits(amountOutMin, outMeta?.decimals ?? 18));
       return {
         kind: "swap",
-        description: `Swap ${inAmt} ${inSym} for at least ${outAmt} ${outSym}`,
+        description: `Swap ${inAmt} ${inSym} for at least ${amountOf(amountOutMin, outMeta)}`,
         selector,
         fnSignature: "swapExactETHForTokens(uint256,address[],address,uint256)",
         contract,
         tokenIn: { symbol: inSym, decimals: 18, amount: inAmt, amountRaw: valueWei.toString() },
-        tokenOut: { symbol: outSym, decimals: outMeta?.decimals ?? 18, address: outAddr, amount: outAmt, amountRaw: amountOutMin.toString() },
+        tokenOut: summary(outAddr, amountOutMin, outMeta),
       };
     }
   }
@@ -251,18 +270,14 @@ async function fromDecoded(
       getTokenMeta(input.chainId, p.tokenIn),
       getTokenMeta(input.chainId, p.tokenOut),
     ]);
-    const inSym = inMeta?.symbol ?? "?";
-    const outSym = outMeta?.symbol ?? "?";
-    const inAmt = trimNum(formatUnits(p.amountIn, inMeta?.decimals ?? 18));
-    const outAmt = trimNum(formatUnits(p.amountOutMinimum, outMeta?.decimals ?? 18));
     return {
       kind: "swap",
-      description: `Swap ${inAmt} ${inSym} for at least ${outAmt} ${outSym}`,
+      description: `Swap ${amountOf(p.amountIn, inMeta)} for at least ${amountOf(p.amountOutMinimum, outMeta)}`,
       selector,
       fnSignature: "exactInputSingle((address,address,uint24,address,uint256,uint256,uint256,uint160))",
       contract,
-      tokenIn: { symbol: inSym, decimals: inMeta?.decimals ?? 18, address: p.tokenIn, amount: inAmt, amountRaw: p.amountIn.toString() },
-      tokenOut: { symbol: outSym, decimals: outMeta?.decimals ?? 18, address: p.tokenOut, amount: outAmt, amountRaw: p.amountOutMinimum.toString() },
+      tokenIn: summary(p.tokenIn, p.amountIn, inMeta),
+      tokenOut: summary(p.tokenOut, p.amountOutMinimum, outMeta),
     };
   }
 
@@ -284,16 +299,13 @@ async function fromDecoded(
   if (fn === "withdraw" && args.length === 1) {
     const amount = args[0] as bigint;
     const meta = await getTokenMeta(input.chainId, input.to!);
-    const symbol = meta?.symbol ?? "?";
-    const decimals = meta?.decimals ?? 18;
-    const amountStr = trimNum(formatUnits(amount, decimals));
     return {
       kind: "withdraw",
-      description: `Unwrap ${amountStr} ${symbol}`,
+      description: `Unwrap ${amountOf(amount, meta)}`,
       selector,
       fnSignature: "withdraw(uint256)",
       contract,
-      token: { symbol, decimals, address: input.to!, amount: amountStr, amountRaw: amount.toString() },
+      token: summary(input.to!, amount, meta),
     };
   }
 
@@ -302,17 +314,14 @@ async function fromDecoded(
     const spender = args[1] as Address;
     const value = args[2] as bigint;
     const meta = await getTokenMeta(input.chainId, input.to!);
-    const symbol = meta?.symbol ?? "?";
-    const decimals = meta?.decimals ?? 18;
-    const amountStr = isMaxApproval(value) ? "unlimited" : trimNum(formatUnits(value, decimals));
     const spenderLabel = getContractLabel(input.chainId, spender) ?? undefined;
     return {
       kind: "permit",
-      description: `Permit ${amountStr} ${symbol} for ${spenderLabel ?? fmtAddr(spender, 4)}`,
+      description: `Permit ${isMaxApproval(value) ? `unlimited ${meta?.symbol ?? UNKNOWN}` : amountOf(value, meta)} for ${spenderLabel ?? fmtAddr(spender, 4)}`,
       selector,
       fnSignature: "permit(address,address,uint256,uint256,uint8,bytes32,bytes32)",
       contract,
-      token: { symbol, decimals, address: input.to!, amount: amountStr, amountRaw: value.toString() },
+      token: summary(input.to!, value, meta),
       spender: { address: spender, label: spenderLabel },
       recipient: { address: owner },
     };
@@ -346,34 +355,77 @@ export interface SemanticTypedData {
   details?: Record<string, unknown>;
 }
 
-export async function describeTypedData(json: unknown, chainId?: number): Promise<SemanticTypedData> {
-  const obj = (typeof json === "string" ? safeJson(json) : json) as { domain?: { name?: string; verifyingContract?: string; chainId?: number }; primaryType?: string; message?: Record<string, unknown> } | null;
+interface TypedData {
+  types?: Record<string, unknown>;
+  domain?: Record<string, unknown>;
+  primaryType?: string;
+  message?: Record<string, unknown>;
+}
+
+// The fields of a struct that its type lists. Only those go into an EIP-712
+// signature; whatever else the data holds is not signed.
+function signedFields(types: Record<string, unknown>, type: string, value: unknown): Record<string, unknown> {
+  const fields = Array.isArray(types[type]) ? (types[type] as { name: string; type: string }[]) : [];
+  const from = (value ?? {}) as Record<string, unknown>;
+  return Object.fromEntries(fields.map(({ name, type: fieldType }) => {
+    const inner = String(fieldType).replace(/\[.*$/, "");
+    const v = from[name];
+    if (!types[inner]) return [name, v];
+    return [name, Array.isArray(v) ? v.map((x) => signedFields(types, inner, x)) : signedFields(types, inner, v)];
+  }));
+}
+
+function signedDomain(data: TypedData): Record<string, unknown> {
+  // Without a domain type of its own the data gets the one viem derives.
+  return signedFields({ EIP712Domain: getTypesForEIP712Domain({ domain: data.domain }), ...data.types }, "EIP712Domain", data.domain);
+}
+
+// The chain an EIP-712 signature is bound to: the domain's chainId, and only
+// when the domain type has that field. Undefined means the signature names no
+// chain and holds on any of them.
+export function typedDataChainId(json: unknown): number | undefined {
+  const obj = (typeof json === "string" ? safeJson(json) : json) as TypedData | null;
+  const domain = obj ? signedDomain(obj) : {};
+  return "chainId" in domain ? Number(domain.chainId) : undefined;
+}
+
+// How much a permit allows. Undefined when the signature does not say, which is
+// not the same as zero.
+function permitAmount(raw: unknown, meta: TokenMeta | null): string | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  try {
+    const amount = BigInt(raw as string);
+    if (isMaxApproval(amount)) return "unlimited";
+    return meta ? trimNum(formatUnits(amount, meta.decimals)) : `${amount} base units`;
+  } catch {
+    return undefined;
+  }
+}
+
+// `fallbackChainId` only helps to look up a token when the data names no chain.
+export async function describeTypedData(json: unknown, fallbackChainId?: number): Promise<SemanticTypedData> {
+  const obj = (typeof json === "string" ? safeJson(json) : json) as TypedData | null;
   if (!obj) return { kind: "generic", description: "Sign typed data" };
-  const domainName = obj.domain?.name ?? "typed data";
-  const domain = obj.domain;
-  const message = obj.message ?? {};
+  const domain = signedDomain(obj);
+  const domainName = shortName(String(domain.name ?? "typed data"));
   const primary = obj.primaryType;
-  const cid = chainId ?? domain?.chainId;
+  const message = signedFields(obj.types ?? {}, String(primary), obj.message);
+  const cid = typedDataChainId(obj) ?? fallbackChainId;
 
   // Permit2 PermitSingle
   if (domainName === "Permit2" && primary === "PermitSingle") {
     const det = (message.details as { token?: string; amount?: string; expiration?: string | number; nonce?: string | number }) ?? {};
     const spenderAddr = (message.spender as Address | undefined) ?? undefined;
     const tokenAddr = det.token as Address | undefined;
-    let symbol = "?", decimals = 18;
-    if (tokenAddr && cid) {
-      const meta = await getTokenMeta(cid, tokenAddr);
-      symbol = meta?.symbol ?? "?";
-      decimals = meta?.decimals ?? 18;
-    }
-    const amount = det.amount ? BigInt(det.amount) : 0n;
-    const amountStr = isMaxApproval(amount) ? "unlimited" : trimNum(formatUnits(amount, decimals));
+    const meta = tokenAddr && cid ? await getTokenMeta(cid, tokenAddr) : null;
+    const symbol = meta?.symbol ?? UNKNOWN;
+    const amount = permitAmount(det.amount, meta);
     const spenderLabel = (spenderAddr && cid) ? (getContractLabel(cid, spenderAddr) ?? undefined) : undefined;
     return {
       kind: "permit2",
-      description: `Permit2: approve ${amountStr} ${symbol} to ${spenderLabel ?? (spenderAddr ? fmtAddr(spenderAddr, 4) : "?")}`,
+      description: `Permit2: approve ${amount ?? "an unknown amount of"} ${amount?.endsWith(" units") ? "of " : ""}${symbol} to ${spenderLabel ?? (spenderAddr ? fmtAddr(spenderAddr, 4) : "?")}${amount ? "" : ", read the raw data"}`,
       domain: domainName,
-      details: { token: tokenAddr, spender: spenderAddr, amount: amount.toString(), expiration: det.expiration, nonce: det.nonce },
+      details: { token: tokenAddr, spender: spenderAddr, amount: det.amount, expiration: det.expiration, nonce: det.nonce },
     };
   }
 
@@ -388,29 +440,29 @@ export async function describeTypedData(json: unknown, chainId?: number): Promis
     };
   }
 
-  // EIP-2612 Permit (per-token)
+  // EIP-2612 Permit (per-token), and DAI's own, which has `allowed` instead of
+  // an amount: everything or nothing.
   if (primary === "Permit" && message.spender) {
-    const value = message.value ? BigInt(String(message.value)) : 0n;
-    const tokenAddr = obj.domain?.verifyingContract as Address | undefined;
-    let symbol = domainName, decimals = 18;
-    if (tokenAddr && cid) {
-      const meta = await getTokenMeta(cid, tokenAddr);
-      if (meta) { symbol = meta.symbol; decimals = meta.decimals; }
-    }
-    const amount = isMaxApproval(value) ? "unlimited" : trimNum(formatUnits(value, decimals));
+    const tokenAddr = domain.verifyingContract as Address | undefined;
+    const meta = tokenAddr && cid ? await getTokenMeta(cid, tokenAddr) : null;
+    const symbol = meta?.symbol ?? domainName;
+    const amount = message.allowed === true ? "unlimited" : permitAmount(message.value, meta);
+    const revokes = message.allowed === false && !("value" in message);
     const spenderAddr = message.spender as Address;
-    const spenderLabel = cid ? (getContractLabel(cid, spenderAddr) ?? undefined) : undefined;
+    const spender = (cid && getContractLabel(cid, spenderAddr)) || fmtAddr(spenderAddr, 4);
     return {
       kind: "permit",
-      description: `${symbol} permit: approve ${amount} to ${spenderLabel ?? fmtAddr(spenderAddr, 4)}`,
+      description: revokes
+        ? `${symbol} permit: revoke the allowance of ${spender}`
+        : `${symbol} permit: approve ${amount ?? "an unknown amount"} to ${spender}${amount ? "" : ", read the raw data"}`,
       domain: domainName,
-      details: { token: tokenAddr, spender: spenderAddr, value: value.toString() },
+      details: { token: tokenAddr, spender: spenderAddr, value: message.value, allowed: message.allowed },
     };
   }
 
   return {
     kind: "generic",
-    description: `Sign ${domainName}${primary ? ` (${primary})` : ""}`,
+    description: `Sign ${domainName}${primary ? ` (${shortName(String(primary))})` : ""}`,
     domain: domainName,
   };
 }

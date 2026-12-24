@@ -1,2 +1,5 @@
 [install]
 auto = true
+
+[test]
+preload = ["@opentui/solid/preload", "./src/testing/stand-ins.ts"]

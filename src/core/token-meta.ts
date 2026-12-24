@@ -4,6 +4,7 @@ import { getKnownChain } from "./chains.ts";
 import { getClient } from "./rpc.ts";
 import { readAlchemyKey } from "./keychain.ts";
 import { withTimeout } from "./promise.ts";
+import { shortName } from "./message.ts";
 
 export interface TokenMeta {
   symbol: string;
@@ -30,8 +31,11 @@ export async function getTokenMeta(
   if (inflight) return inflight;
   const promise = (async () => {
     try {
-      const result = (await alchemyMeta(chainId, address)) ?? (await onchainMeta(chainId, address));
+      const found = (await alchemyMeta(chainId, address)) ?? (await onchainMeta(chainId, address));
+      const result = found && { ...found, symbol: shortName(String(found.symbol)) };
       META_CACHE.set(key, result);
+      // Nothing found may only mean that nobody answered in time.
+      if (!result) setTimeout(() => META_CACHE.delete(key), 60_000).unref();
       return result;
     } finally {
       META_INFLIGHT.delete(key);
@@ -59,8 +63,9 @@ async function alchemyMeta(chainId: number, address: Address): Promise<TokenMeta
     if (!resp.ok) return null;
     const j = (await resp.json()) as { result?: { name?: string; symbol?: string; decimals?: number } };
     const r = j.result;
-    if (!r || (r.symbol === undefined && r.decimals === undefined)) return null;
-    return { symbol: r.symbol ?? "?", decimals: r.decimals ?? 18, name: r.name };
+    // Without its decimals an amount cannot be written: ask the token itself.
+    if (typeof r?.decimals !== "number") return null;
+    return { symbol: r.symbol ?? "?", decimals: r.decimals, name: r.name };
   } catch {
     return null;
   }

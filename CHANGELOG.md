@@ -5,6 +5,27 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.2] - 2026-12-24
+
+### Added
+- The popup shows which wallet signs, and the ETH that goes out with a contract call ("sends 5 ETH with this call"). Touch ID names that amount too.
+- The popup closes by itself when its request is gone, and says so.
+- Tests for signing, approvals, the popup and what a page may call. They run against stand-ins and never reach a real wallet.
+
+### Changed
+- A request can be taken back until the moment it is signed, also after the approval: by a reject, by `kura reset`, or because its caller went away (a closed or reloaded tab, Ctrl-C in `kura send`).
+- A request signs with the wallet that belonged to its site when it arrived. If the site gets another wallet, or is disconnected, its open requests are withdrawn and the page has to ask again.
+- A web page can ask, read its own connection, disconnect itself and use the read-only RPC, each for its own origin. All other routes answer kura's own command line and windows only. `walletName` counts only from those.
+- The daemon answers under its own address only, and marks its answers `no-store`.
+
+### Fixed
+- Token permits show what the signature allows. A DAI permit says "approve unlimited" or "revoke the allowance", and one without a readable amount says so.
+- When the decimals of a token cannot be looked up, the bare number is shown instead of an amount with 18 decimals.
+- `personal_sign` signs exactly the bytes it is given, 32-byte hashes included.
+- For typed data, the popup takes the chain from the data that is signed.
+- Long messages, token names and calldata no longer run off the popup. Characters that hide or turn text are written out, and `j`/`k` scroll the calldata views.
+- `kura send --wallet X` signs with wallet X.
+
 ## [0.2.1] - 2026-12-24
 
 ### Fixed
@@ -92,6 +113,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `encodeErc20Transfer(to, amount)` extracted to `core/decode-tx.ts`; CLI and TUI now share one ERC20 transfer encoder.
 - `DEFAULT_HOT_CAPABILITIES` constant + `mergeChains(hot)` helper added to `core/chains.ts` so CLI and TUI add flows can't drift on capability defaults.
 
+[0.2.2]: https://github.com/alkautsarf/kura/releases/tag/v0.2.2
 [0.2.1]: https://github.com/alkautsarf/kura/releases/tag/v0.2.1
 [0.2.0]: https://github.com/alkautsarf/kura/releases/tag/v0.2.0
 [0.1.24]: https://github.com/alkautsarf/kura/releases/tag/v0.1.24

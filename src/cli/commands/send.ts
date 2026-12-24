@@ -62,6 +62,7 @@ export async function run(positional: string[], args: { chain?: string | number;
 
   const data = isNative ? "0x" : encodeErc20Transfer(resolved.address as Address, amount);
   const payload = {
+    walletName,
     from: wallet.address,
     to: isNative ? resolved.address : (tokenAddr as Address),
     data,

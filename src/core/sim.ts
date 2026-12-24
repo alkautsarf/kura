@@ -3,6 +3,7 @@ import { readTenderlyKey } from "./keychain.ts";
 import { withTimeout } from "./promise.ts";
 import { getTokenMeta } from "./token-meta.ts";
 import { getKnownChain } from "./chains.ts";
+import { shortName } from "./message.ts";
 
 export interface SimInput {
   chainId: number;
@@ -111,8 +112,11 @@ export async function simulate(input: SimInput, cfg: SimConfig = {}): Promise<Si
   const ok = tx?.status === true && (json.simulation?.status ?? true);
   let diffs: BalanceDiff[] = (json.asset_changes ?? []).map((ac) => ({
     token: ac.token_info?.contract_address ?? "native",
-    symbol: ac.token_info?.symbol ?? "?",
-    decimals: ac.token_info?.decimals ?? 18,
+    ...unitOf(ac.token_info?.contract_address
+      ? typeof ac.token_info.decimals === "number"
+        ? { symbol: shortName(String(ac.token_info.symbol ?? "?")), decimals: ac.token_info.decimals }
+        : null
+      : { symbol: shortName(String(ac.token_info?.symbol ?? "?")), decimals: 18 }),
     delta: ac.raw_amount ?? ac.amount ?? "0",
     usd: ac.dollar_value ? Number(ac.dollar_value) : undefined,
   }));
@@ -125,7 +129,7 @@ export async function simulate(input: SimInput, cfg: SimConfig = {}): Promise<Si
   }
   return {
     ok,
-    reason: tx?.error_message,
+    reason: tx?.error_message && shortName(String(tx.error_message), 200),
     gasUsed: tx?.gas_used !== undefined ? String(tx.gas_used) : undefined,
     diffs,
     raw: json,
@@ -163,6 +167,11 @@ interface TenderlyResponse {
 
 const TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
 
+// How a token's amounts are written. Without its decimals: the bare number.
+function unitOf(meta: { symbol: string; decimals: number } | null): { symbol: string; decimals: number } {
+  return meta ? { symbol: meta.symbol, decimals: meta.decimals } : { symbol: "base units of an unknown token", decimals: 0 };
+}
+
 async function diffsFromLogs(chainId: number, user: Address, json: TenderlyResponse): Promise<BalanceDiff[]> {
   const logs = json.transaction?.transaction_info?.logs ?? [];
   const me = user.toLowerCase();
@@ -189,8 +198,7 @@ async function diffsFromLogs(chainId: number, user: Address, json: TenderlyRespo
       const meta = await getTokenMeta(chainId, token as Address).catch(() => null);
       return {
         token,
-        symbol: meta?.symbol ?? "?",
-        decimals: meta?.decimals ?? 18,
+        ...unitOf(meta),
         delta: delta.toString(),
       };
     }),

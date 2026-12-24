@@ -1,6 +1,12 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 
+// A test names a home of its own (src/testing/stand-ins.ts), wherever it is
+// started from, or it does not run.
+if (process.env.NODE_ENV === "test" && !process.env.KURA_HOME) {
+  throw new Error("a test needs a KURA_HOME of its own: run `bun test src` from the root of the repo");
+}
+
 export const KURA_HOME = process.env.KURA_HOME ?? join(homedir(), ".kura");
 
 export const PATH_CONFIG = join(KURA_HOME, "config.toml");

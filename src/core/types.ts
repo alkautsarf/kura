@@ -46,6 +46,16 @@ export interface PendingRequest {
   chainId: number;
   payload: unknown;
   createdAt: number;
+  // Only on requests that end in a signature.
+  wallet?: SigningWallet;
+}
+
+// The wallet a request is signed with, looked up when the request arrives.
+export interface SigningWallet {
+  name: string;
+  address?: Address;
+  // It came from the site's grant, not from the default or an explicit choice.
+  granted: boolean;
 }
 
 export interface AuditEvent {

@@ -26,6 +26,8 @@ export interface PendingEntry {
   risk?: RiskResult;
   semantic?: SemanticTx;
   enriched: boolean;
+  // Fires when an approved request is taken back before it was signed.
+  withdrawn: AbortController;
   resolver: (result: { decision: Decision; txHash?: string; error?: string }) => void;
   resolved: boolean;
 }
@@ -64,10 +66,13 @@ export function enqueue(
       semantic: meta.semantic,
       enriched: meta.simulation !== undefined || meta.risk !== undefined || meta.semantic !== undefined,
       resolved: false,
+      withdrawn: new AbortController(),
       resolver: (result) => {
         if (entry.resolved) return;
         entry.resolved = true;
-        queue.delete(request.id);
+        // An approved request stays listed until claim(): a reject still has to
+        // find it while the simulation or Touch ID runs.
+        if (result.decision !== "approve") queue.delete(request.id);
         emit("request:resolved", { id: request.id, decision: result.decision });
         logAudit("request_resolved", {
           id: request.id,
@@ -115,9 +120,40 @@ export function decide(
   result: { txHash?: string; error?: string } = {},
 ): boolean {
   const entry = queue.get(id);
-  if (!entry || entry.resolved) return false;
+  if (!entry) return false;
+  // Already approved: only a no still changes anything.
+  if (entry.resolved) return decision === "reject" && withdraw(id, result.error ?? "rejected");
   entry.resolver({ decision, ...result });
   return true;
+}
+
+// Takes a request back. One that waits for a decision is rejected, an approved
+// one is stopped as long as it isn't signed. Returns false when there is
+// nothing left to stop.
+export function withdraw(id: string, error: string): boolean {
+  const entry = queue.get(id);
+  if (!entry) return false;
+  if (!entry.resolved) {
+    entry.resolver({ decision: "reject", error });
+    return true;
+  }
+  queue.delete(id);
+  entry.withdrawn.abort(new Error(error));
+  emit("request:withdrawn", { id });
+  void logAudit("request_withdrawn", {
+    id,
+    source: entry.request.source,
+    chainId: entry.request.chainId,
+    kind: entry.request.kind,
+    error,
+  }).catch(() => {});
+  return true;
+}
+
+// The last step before an approved request takes effect. True exactly once, and
+// only if nobody took the request back; from here on a reject comes too late.
+export function claim(id: string): boolean {
+  return queue.delete(id);
 }
 
 // Force-clear pending state. Used by `kura reset` to recover from a wedged
@@ -128,9 +164,9 @@ export function decide(
 // themselves — the CLI does that externally via pkill so the kill survives
 // even when the daemon is healthy but the popup is the wedge.
 export function reset(): { cleared: number } {
-  const entries = [...queue.values()].filter((e) => !e.resolved);
+  const entries = [...queue.values()];
   for (const entry of entries) {
-    entry.resolver({ decision: "reject", error: "reset by user" });
+    withdraw(entry.request.id, "reset by user");
   }
   currentPopupId = null;
   emit("request:reset", { cleared: entries.length });
@@ -195,6 +231,11 @@ async function spawnPopup(id: string): Promise<void> {
       return;
     }
     extraArgs.push("-t", session);
+  }
+  // Taken back while we looked for a session: don't raise the terminal for it.
+  if (!queue.has(id)) {
+    onPopupExited(id, 0);
+    return;
   }
   // Steal focus FIRST so Ghostty is foregrounded by the time the popup
   // renders inside it. Calling activate after spawn races: tmux sometimes

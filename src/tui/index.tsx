@@ -1022,7 +1022,7 @@ function SendModal(props: {
         kind: "eth_sendTransaction",
         chainId: props.chainId,
         source: "tui:send",
-        payload: { from: props.wallet.address, to: target, data: dataField, value },
+        payload: { walletName: props.wallet.name, from: props.wallet.address, to: target, data: dataField, value },
       });
       if (result.decision === "approve") {
         setStatus(`approved ${result.txHash ?? ""}`);

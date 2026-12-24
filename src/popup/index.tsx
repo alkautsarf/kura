@@ -1,9 +1,10 @@
-import { render, useKeyboard, useRenderer } from "@opentui/solid";
-import { createSignal, Show, For, onCleanup, onMount } from "solid-js";
-import { hexToString } from "viem";
+import { render, useKeyboard, useRenderer, useTerminalDimensions } from "@opentui/solid";
+import { createMemo, createSignal, Show, For, onCleanup, onMount } from "solid-js";
+import { bytesToHex } from "viem";
 import type { PendingRequest, RiskFinding, RiskLevel, RiskResult, SimulationResult } from "../core/types.ts";
 import type { SemanticTx } from "../core/decode-tx.ts";
-import { describeTypedData } from "../core/decode-tx.ts";
+import { describeTypedData, sentAlong, typedDataChainId } from "../core/decode-tx.ts";
+import { messageBytes, messageText, showInvisible } from "../core/message.ts";
 import { fmtAddr } from "../cli/format.ts";
 import { getKnownChain, reloadHotChains } from "../core/chains.ts";
 import { getConfig } from "../core/config.ts";
@@ -51,9 +52,77 @@ type View = "outcome" | "calldata" | "expanded";
 
 interface PopupProps {
   initial: PendingDetail;
-  fetchLatest: () => Promise<PendingDetail | null>;
+  // "gone" once the daemon no longer has the request.
+  fetchLatest: () => Promise<PendingDetail | "gone" | null>;
   fetchFees: (chainId: number) => Promise<FeeData | null>;
   onDecide: (decision: "approve" | "reject") => Promise<void>;
+  onGone: () => void;
+}
+
+// Sign requests as text for the calldata views. Undefined for everything else,
+// which has real calldata.
+function signedText(kind: string, payload: Record<string, unknown>): { label: string; text: string } | undefined {
+  const params = (payload.params as unknown[]) ?? [];
+  if (kind === "personal_sign") {
+    const message = String(params[0] ?? "");
+    const text = messageText(message);
+    if (text !== undefined) return { label: "message", text };
+    const bytes = messageBytes(message);
+    return { label: `raw bytes (${bytes.length})`, text: bytesToHex(bytes) };
+  }
+  if (kind === "eth_signTypedData_v4") {
+    const data = params[1];
+    try {
+      const parsed = typeof data === "string" ? JSON.parse(data) : data;
+      return { label: "typed data (EIP-712)", text: showInvisible(JSON.stringify(parsed, null, 2) ?? "") };
+    } catch {
+      return { label: "typed data (EIP-712)", text: showInvisible(String(data ?? "")) };
+    }
+  }
+  return undefined;
+}
+
+// The columns a character takes, rather one too many than one too few:
+// terminals disagree about the width of symbols and emoji.
+function columns(text: string): number {
+  return [...text].reduce((sum, c) => sum + (c < "\u1100" ? 1 : 2), 0);
+}
+
+// Breaks long lines instead of cutting them, so nothing that gets signed is
+// missing from the view.
+const characters = new Intl.Segmenter();
+function wrapLines(text: string, width: number): string[] {
+  return text.replaceAll("\t", "  ").split("\n").flatMap((line) => {
+    if (columns(line) <= width) return [line];
+    const out: string[] = [];
+    let row = "";
+    let used = 0;
+    for (const { segment } of characters.segment(line)) {
+      const wide = columns(segment);
+      if (row && used + wide > width) {
+        out.push(row);
+        row = "";
+        used = 0;
+      }
+      row += segment;
+      used += wide;
+    }
+    return [...out, row];
+  });
+}
+
+// The window of rows a long text gets: as wide as the popup, and never more
+// rows than are left next to the `taken` other ones. The popup draws rows that
+// do not fit over each other.
+function useWindow(text: () => string, most: number, taken: () => number, least = 1) {
+  const size = useTerminalDimensions();
+  const lines = createMemo(() => wrapLines(text(), Math.max(10, size().width - 2)));
+  const rows = () => Math.max(least, Math.min(most, size().height - taken()));
+  return {
+    lines,
+    offset: (scroll: number) => Math.max(0, Math.min(scroll, lines().length - rows())),
+    from: (offset: number) => lines().slice(offset, offset + rows()),
+  };
 }
 
 function cleanSource(src: string): string {
@@ -80,7 +149,7 @@ function fmtAmt(raw: string | undefined, decimals: number): string {
   }
 }
 
-function Popup(props: PopupProps) {
+export function Popup(props: PopupProps) {
   const [view, setView] = createSignal<View>("outcome");
   const [busy, setBusy] = createSignal(false);
   const [status, setStatus] = createSignal<string>("");
@@ -108,26 +177,32 @@ function Popup(props: PopupProps) {
   //   - semantic: ~500ms (ABI decode + token meta)
   //   - simulation: 5-15s (Tenderly full-mode is slow on V4 swaps)
   //   - risk: depends on sim result
-  // Stop polling once all three are present, OR after 60 attempts (~18s).
+  // Once all three are present, OR after 60 attempts (~18s), keep asking once a
+  // second whether the request is still there: the caller can take it back, and
+  // then this popup has nothing left to decide.
   onMount(() => {
     let attempts = 0;
+    let timer: ReturnType<typeof setTimeout>;
+    onCleanup(() => clearTimeout(timer));
     const isComplete = (d: PendingDetail): boolean => {
       const isWrite = d.request.kind === "eth_sendTransaction" || d.request.kind === "batch";
       if (!isWrite) return d.risk !== undefined;
       return d.semantic !== undefined && d.simulation !== undefined && d.risk !== undefined;
     };
-    if (isComplete(props.initial)) return;
     const tick = async () => {
-      if (attempts > 60) return;
       attempts += 1;
       const next = await props.fetchLatest().catch(() => null);
-      if (next) {
-        setDetail(next);
-        if (isComplete(next)) return;
+      if (busy()) return;
+      if (next === "gone") {
+        setBusy(true);
+        setStatus("request withdrawn, closing");
+        props.onGone();
+        return;
       }
-      setTimeout(tick, 300);
+      if (next && !isComplete(detail())) setDetail(next);
+      timer = setTimeout(tick, isComplete(detail()) || attempts > 60 ? 1000 : 300);
     };
-    setTimeout(tick, 250);
+    timer = setTimeout(tick, 250);
   });
 
   // Decode typed-data sign requests asynchronously (semantic decode involves
@@ -144,18 +219,7 @@ function Popup(props: PopupProps) {
   });
 
   const calldataText = (): string => {
-    const d = detail();
-    if (d.request.kind === "eth_signTypedData_v4") {
-      const params = ((d.request.payload as { params?: unknown[] }).params ?? []) as unknown[];
-      const data = params[1];
-      try {
-        const parsed = typeof data === "string" ? JSON.parse(data) : data;
-        return JSON.stringify(parsed, null, 2);
-      } catch {
-        return String(data ?? "");
-      }
-    }
-    return ((d.request.payload as { data?: string }).data ?? "0x");
+    return signedText(kind(), payload())?.text ?? (payload().data as string | undefined) ?? "0x";
   };
 
   useKeyboard((key) => {
@@ -218,10 +282,15 @@ function Popup(props: PopupProps) {
   };
 
   const chainInfo = () => {
-    const cid = detail().request.chainId;
-    const c = getKnownChain(cid);
+    // Typed data names its own chain, which can differ from the one the site is
+    // on. The signature holds on the chain in the data, so show that one.
+    const typed = kind() === "eth_signTypedData_v4";
+    const cid = typed
+      ? typedDataChainId(((payload().params as unknown[]) ?? [])[1])
+      : detail().request.chainId;
+    const c = cid === undefined ? undefined : getKnownChain(cid);
     return {
-      label: c ? `${c.name} (${cid})` : String(cid),
+      label: cid === undefined ? "any (none in the signature)" : c ? `${c.name} (${cid})` : String(cid),
       symbol: c?.symbol ?? "ETH",
       noSim: c?.capabilities.simulation === "rpc-only",
     };
@@ -283,6 +352,12 @@ interface NormalViewProps {
 }
 
 function NormalView(props: NormalViewProps) {
+  const size = useTerminalDimensions();
+  // The rows around a message. The site's name and the findings can wrap.
+  const around = () => {
+    const rows = (text: string, beside: number) => wrapLines(text, Math.max(10, size().width - 2 - beside)).length;
+    return 12 + rows(props.source, 8) + props.risk.findings.reduce((sum, f) => sum + rows(f.message, 14 + f.id.length), 0);
+  };
   return (
     <box flexDirection="column" paddingLeft={1} paddingRight={1} paddingBottom={1} width="100%" height="100%">
       <box flexDirection="row" justifyContent="space-between">
@@ -293,13 +368,19 @@ function NormalView(props: NormalViewProps) {
         </box>
         <text fg={COLORS.dim}>{`[tab] view: ${props.view}`}</text>
       </box>
-      <box flexDirection="row" marginTop={1}>
+      {/* In a popup too small for everything, the rows that say who asks, which
+          wallet signs and how risky it is keep their place. */}
+      <box flexDirection="row" marginTop={1} flexShrink={0}>
         <text fg={COLORS.label}>request </text>
         <text fg={COLORS.value}>{props.detail.request.id.slice(0, 8)}</text>
+        <Show when={props.detail.request.wallet}>
+          <text fg={COLORS.label}>  ·  wallet </text>
+          <text fg={COLORS.value}>{props.detail.request.wallet!.name}</text>
+        </Show>
         <text fg={COLORS.label}>  ·  chain </text>
         <text fg={COLORS.value}>{props.chainLabel}</text>
       </box>
-      <box flexDirection="row">
+      <box flexDirection="row" flexShrink={0}>
         <text fg={COLORS.label}>source  </text>
         <text fg={COLORS.accent}>{props.source}</text>
       </box>
@@ -315,6 +396,7 @@ function NormalView(props: NormalViewProps) {
           fees={props.fees}
           chainSymbol={props.chainSymbol}
           chainNoSim={props.chainNoSim}
+          around={around()}
         />
       </Show>
       <Show when={props.view === "calldata"}>
@@ -327,7 +409,7 @@ function NormalView(props: NormalViewProps) {
       </Show>
 
       <Show when={props.view === "outcome"}>
-        <box marginTop={1} flexDirection="column">
+        <box marginTop={1} flexDirection="column" flexShrink={0}>
           <box flexDirection="row">
             <text fg={COLORS.label}>risk    </text>
             <text fg={LEVEL_COLORS[props.risk.level]} attributes={1}>{`[${LEVEL_LABEL[props.risk.level]}]`}</text>
@@ -358,7 +440,7 @@ function NormalView(props: NormalViewProps) {
 
 function FooterHints(props: { view: View; busy: boolean; status: string }) {
   return (
-    <box flexDirection="row" justifyContent="space-between">
+    <box flexDirection="row" justifyContent="space-between" flexShrink={0}>
       <box flexDirection="row">
         <text fg={COLORS.ok}>[a]</text><text fg={COLORS.dim}> approve (Touch ID)  </text>
         <text fg={COLORS.bad}>[r]</text><text fg={COLORS.dim}> reject  </text>
@@ -387,18 +469,19 @@ function OutcomeView(props: {
   fees: FeeData | null;
   chainSymbol: string;
   chainNoSim: boolean;
+  around: number;
 }) {
   const isConnect = props.kind === "connect";
   const isSign = props.kind === "personal_sign" || props.kind === "eth_signTypedData_v4";
   const isBatch = props.kind === "batch";
   const isTx = props.kind === "eth_sendTransaction";
   return (
-    <box marginTop={1} flexDirection="column">
+    <box marginTop={1} flexDirection="column" overflow="hidden" minHeight={2}>
       <Show when={isConnect}>
         <ConnectOutcome payload={props.payload} />
       </Show>
       <Show when={isSign}>
-        <SignOutcome kind={props.kind} payload={props.payload} typedSummary={props.typedSummary} />
+        <SignOutcome kind={props.kind} payload={props.payload} typedSummary={props.typedSummary} around={props.around} />
       </Show>
       <Show when={isBatch}>
         <BatchOutcome payload={props.payload} />
@@ -422,28 +505,18 @@ function ConnectOutcome(props: { payload: Record<string, unknown> }) {
   );
 }
 
-function SignOutcome(props: { kind: string; payload: Record<string, unknown>; typedSummary: string }) {
-  const params = (props.payload.params as unknown[]) ?? [];
+function SignOutcome(props: { kind: string; payload: Record<string, unknown>; typedSummary: string; around: number }) {
   if (props.kind === "personal_sign") {
-    const msgHex = params[0];
-    let pretty = "";
-    try {
-      if (typeof msgHex === "string" && msgHex.startsWith("0x")) {
-        try {
-          pretty = hexToString(msgHex as `0x${string}`);
-        } catch {
-          pretty = msgHex;
-        }
-      } else {
-        pretty = String(msgHex ?? "");
-      }
-    } catch {
-      pretty = JSON.stringify(params);
-    }
+    const { label, text } = signedText(props.kind, props.payload)!;
+    const view = useWindow(() => text, 10, () => props.around, 0);
+    const left = () => view.lines().length - view.from(0).length;
     return (
       <box flexDirection="column">
-        <text>sign request:</text>
-        <text fg={COLORS.accent}>{pretty.slice(0, 600)}</text>
+        <text flexShrink={0}>{label === "message" ? "sign request:" : `sign request, ${label}:`}</text>
+        <Show when={left() > 0}>
+          <text fg={COLORS.warn} flexShrink={0}>{`${left()} more ${left() === 1 ? "line" : "lines"}, press [tab] to read ${left() === 1 ? "it" : "them"}`}</text>
+        </Show>
+        <text fg={COLORS.accent}>{view.from(0).join("\n")}</text>
       </box>
     );
   }
@@ -486,8 +559,12 @@ function TxOutcome(props: {
   chainSymbol: string;
   chainNoSim: boolean;
 }) {
+  const along = () => sentAlong(props.semantic, props.payload.value, props.chainSymbol);
   return (
     <box flexDirection="column">
+      <Show when={along()}>
+        <text fg={COLORS.warn} attributes={1} flexShrink={0}>{along()}</text>
+      </Show>
       <Show
         when={props.semantic}
         fallback={
@@ -615,7 +692,7 @@ function BalanceBox(props: {
   const hasDiffs = () => outDiffs().length > 0 || inDiffs().length > 0;
   return (
     <box marginTop={1} flexDirection="column">
-      <text fg={COLORS.label}>predicted balance</text>
+      <text fg={COLORS.label} flexShrink={0}>predicted balance</text>
       <Show
         when={hasDiffs()}
         fallback={
@@ -638,7 +715,7 @@ function BalanceBox(props: {
       >
         <For each={outDiffs()}>
           {(d) => (
-            <box flexDirection="row">
+            <box flexDirection="row" flexShrink={0}>
               <text fg={COLORS.bad}>  OUT  </text>
               <text fg={COLORS.bad}>{fmtAmt(d.delta, d.decimals)} {d.symbol}</text>
               <Show when={d.usd}>
@@ -676,37 +753,22 @@ function NoDiffsMessage(props: { semantic: SemanticTx | undefined }) {
 }
 
 function CalldataView(props: { semantic: SemanticTx | undefined; payload: Record<string, unknown>; kind: string; scroll: number }) {
-  if (props.kind === "eth_signTypedData_v4") {
-    const params = (props.payload.params as unknown[]) ?? [];
-    const data = params[1];
-    let pretty = "";
-    try {
-      const parsed = typeof data === "string" ? JSON.parse(data) : data;
-      pretty = JSON.stringify(parsed, null, 2);
-    } catch {
-      pretty = String(data ?? "");
-    }
-    const allLines = pretty.split("\n");
-    const VIEWPORT = 10;
-    const offset = Math.max(0, Math.min(props.scroll, Math.max(0, allLines.length - VIEWPORT)));
-    const visible = allLines.slice(offset, offset + VIEWPORT);
+  const signed = signedText(props.kind, props.payload);
+  if (signed) {
+    const view = useWindow(() => signed.text, 10, () => 10);
+    const offset = () => view.offset(props.scroll);
+    const visible = () => view.from(offset());
     return (
       <box marginTop={1} flexDirection="column">
-        <text fg={COLORS.label}>{`typed data (EIP-712)  ·  ${offset + 1}-${offset + visible.length} / ${allLines.length}`}</text>
-        <For each={visible}>{(c) => <text fg={COLORS.accent}>{c.slice(0, 100)}</text>}</For>
+        <text fg={COLORS.label}>{`${signed.label}  ·  ${offset() + 1}-${offset() + visible().length} / ${view.lines().length}`}</text>
+        <For each={visible()}>{(c) => <text fg={COLORS.accent}>{c}</text>}</For>
       </box>
     );
   }
   const data = (props.payload.data as string) ?? "0x";
-  const CHUNK_WIDTH = 80;
-  const allChunks = (() => {
-    const out: string[] = [];
-    for (let i = 0; i < data.length; i += CHUNK_WIDTH) out.push(data.slice(i, i + CHUNK_WIDTH));
-    return out;
-  })();
-  const VIEWPORT = 8;
-  const offset = Math.max(0, Math.min(props.scroll, Math.max(0, allChunks.length - VIEWPORT)));
-  const visible = allChunks.slice(offset, offset + VIEWPORT);
+  const view = useWindow(() => data, 8, () => 15);
+  const offset = () => view.offset(props.scroll);
+  const visible = () => view.from(offset());
   const selector = props.semantic?.selector ?? data.slice(0, 10);
   return (
     <box marginTop={1} flexDirection="column">
@@ -729,8 +791,8 @@ function CalldataView(props: { semantic: SemanticTx | undefined; payload: Record
           </Show>
         </box>
       </Show>
-      <text fg={COLORS.label} marginTop={1}>{`raw  ·  ${data.length} chars  ·  lines ${offset + 1}-${offset + visible.length} / ${allChunks.length}  ·  [e] expand`}</text>
-      <For each={visible}>{(c) => <text>{c}</text>}</For>
+      <text fg={COLORS.label} marginTop={1}>{`raw  ·  ${data.length} chars  ·  lines ${offset() + 1}-${offset() + visible().length} / ${view.lines().length}  ·  [e] expand`}</text>
+      <For each={visible()}>{(c) => <text>{c}</text>}</For>
     </box>
   );
 }
@@ -745,33 +807,13 @@ function ExpandedCalldata(props: {
   status: string;
 }) {
   // Same flush-top padding as NormalView for visual consistency.
-  const isTypedData = props.kind === "eth_signTypedData_v4";
-  const fullText = (() => {
-    if (isTypedData) {
-      const params = (props.payload.params as unknown[]) ?? [];
-      const data = params[1];
-      try {
-        const parsed = typeof data === "string" ? JSON.parse(data) : data;
-        return JSON.stringify(parsed, null, 2);
-      } catch {
-        return String(data ?? "");
-      }
-    }
-    return (props.payload.data as string) ?? "0x";
-  })();
-  const lines = (() => {
-    if (isTypedData) return fullText.split("\n").map((l) => l.slice(0, 200));
-    const out: string[] = [];
-    for (let i = 0; i < fullText.length; i += 100) out.push(fullText.slice(i, i + 100));
-    return out;
-  })();
-  // Reserve 2 rows: 1 for top header, 1 for footer. Body fills the rest.
-  // Conservative VIEWPORT — opentui doesn't expose pane height to children.
-  // Use a generous default (28); user can scroll.
-  const VIEWPORT = 28;
-  const offset = Math.max(0, Math.min(props.scroll, Math.max(0, lines.length - VIEWPORT)));
-  const visible = lines.slice(offset, offset + VIEWPORT);
-  const tag = isTypedData ? "typed-data" : "calldata";
+  const signed = signedText(props.kind, props.payload);
+  // Reserves rows for the header, which may wrap, and the footer. Body fills the
+  // rest; the user can scroll.
+  const view = useWindow(() => signed?.text ?? (props.payload.data as string) ?? "0x", 28, () => 5);
+  const offset = () => view.offset(props.scroll);
+  const visible = () => view.from(offset());
+  const tag = signed ? signed.label : "calldata";
   return (
     <box flexDirection="column" paddingLeft={1} paddingRight={1} paddingBottom={1} width="100%" height="100%">
       <box flexDirection="row" justifyContent="space-between">
@@ -782,9 +824,9 @@ function ExpandedCalldata(props: {
           <text fg={COLORS.dim}> · </text>
           <text fg={COLORS.label}>{tag}</text>
         </box>
-        <text fg={COLORS.label}>{`lines ${offset + 1}-${offset + visible.length} / ${lines.length}  ·  [j/k] scroll`}</text>
+        <text fg={COLORS.label}>{`lines ${offset() + 1}-${offset() + visible().length} / ${view.lines().length}  ·  [j/k] scroll`}</text>
       </box>
-      <For each={visible}>{(c) => <text fg={isTypedData ? COLORS.accent : COLORS.value}>{c}</text>}</For>
+      <For each={visible()}>{(c) => <text fg={signed ? COLORS.accent : COLORS.value}>{c}</text>}</For>
       <box flexGrow={1} />
       <box flexDirection="row" justifyContent="space-between">
         <box flexDirection="row">
@@ -800,6 +842,19 @@ function ExpandedCalldata(props: {
   );
 }
 
+// "gone" is the daemon saying it has no such request. Null is a call that
+// failed, which may pass.
+export async function fetchRequest(url: string, init: RequestInit): Promise<PendingDetail | "gone" | null> {
+  try {
+    const resp = await fetch(url, init);
+    if (resp.status === 404) return "gone";
+    if (!resp.ok) return null;
+    return (await resp.json()) as PendingDetail;
+  } catch {
+    return null;
+  }
+}
+
 export async function run(args: string[]): Promise<void> {
   const id = args[0];
   if (!id) {
@@ -812,15 +867,7 @@ export async function run(args: string[]): Promise<void> {
   const base = `https://${cfg.daemonHost}:${cfg.daemonPort}`;
   const fetchOpts: RequestInit & { tls?: { rejectUnauthorized: boolean } } = { headers: { "X-Kura-Key": secret }, tls: { rejectUnauthorized: false } };
 
-  const fetchDetail = async (): Promise<PendingDetail | null> => {
-    try {
-      const resp = await fetch(`${base}/requests/${id}`, fetchOpts);
-      if (!resp.ok) return null;
-      return (await resp.json()) as PendingDetail;
-    } catch {
-      return null;
-    }
-  };
+  const fetchDetail = () => fetchRequest(`${base}/requests/${id}`, fetchOpts);
 
   const fetchFees = async (chainId: number): Promise<FeeData | null> => {
     try {
@@ -833,7 +880,7 @@ export async function run(args: string[]): Promise<void> {
   };
 
   const initial = await fetchDetail();
-  if (!initial) {
+  if (!initial || initial === "gone") {
     console.error(`request ${id} not found`);
     process.exit(1);
   }
@@ -844,21 +891,29 @@ export async function run(args: string[]): Promise<void> {
   disableTerminalNotifications();
   attachRestoreHandlers();
 
+  // Long enough to read why the popup goes away, and to catch a key that was
+  // already on its way instead of passing it to the pane below.
+  const onGone = () => { setTimeout(() => quit(0), 800); };
+
   let resolved = false;
   const onDecide = async (decision: "approve" | "reject") => {
     if (resolved) return;
     resolved = true;
-    await fetch(`${base}/requests/${id}/decision`, {
+    const resp = await fetch(`${base}/requests/${id}/decision`, {
       method: "POST",
       headers: { "X-Kura-Key": secret, "Content-Type": "application/json" },
       body: JSON.stringify({ decision }),
       tls: { rejectUnauthorized: false },
     } as RequestInit);
+    if (resp.status === 404) {
+      onGone();
+      throw new Error("request withdrawn, nothing was signed");
+    }
     setTimeout(() => quit(0), 200);
   };
 
   render(
-    () => <Popup initial={initial} fetchLatest={fetchDetail} fetchFees={fetchFees} onDecide={onDecide} />,
+    () => <Popup initial={initial} fetchLatest={fetchDetail} fetchFees={fetchFees} onDecide={onDecide} onGone={onGone} />,
     { exitSignals: [], exitOnCtrlC: false },
   );
 }
