@@ -130,12 +130,25 @@ export const simulation = {
   from: [] as string[],
   reason: undefined as string | undefined,
   swap: undefined as { wei: bigint; token: string; amount: bigint } | undefined,
+  // Transfers it shows besides, as logs.
+  logs: [] as { address: string; topics: string[]; data?: string }[],
 };
+export const topic = (address: string) => `0x${address.slice(2).toLowerCase().padStart(64, "0")}`;
+export const TRANSFER = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
 // A token whose symbol is many lines long.
 export const TALL_TOKEN = "0x00000000000000000000000000000000000000ee";
 
 // A token that does not answer.
 export const SILENT_TOKEN = "0x00000000000000000000000000000000000000ff";
+// An NFT: it has a name and no decimals.
+export const NFT = "0x00000000000000000000000000000000000000ab";
+// A token that calls itself a piece of a sentence, and one with 3000 decimals.
+export const TALKING_TOKEN = "0x00000000000000000000000000000000000000ba";
+export const LONG_TOKEN = "0x00000000000000000000000000000000000000bb";
+// Addresses without code, and ones GoPlus knows for stealing.
+export const plain = new Set<string>(), flagged = new Set<string>();
+// Chains on which no address has code.
+export const empty = new Set<number>();
 
 const string = (value: string) => encodeAbiParameters([{ type: "string" }], [value]);
 const uint = (value: bigint) => encodeAbiParameters([{ type: "uint256" }], [value]);
@@ -149,7 +162,13 @@ async function rpc(chainId: number, method: string, params: any[]): Promise<unkn
     case "eth_gasPrice": return "0x10";
     case "eth_getBlockByNumber": return { number: "0x1", baseFeePerGas: "0x10", gasLimit: "0x1c9c380", timestamp: "0x1", transactions: [] };
     // Every token has 6 decimals and carries its chain in the symbol.
-    case "eth_call": if (params[0].to === SILENT_TOKEN) return undefined; return params[0].data === "0x95d89b41" ? string(params[0].to === TALL_TOKEN ? `TALL${"\n".repeat(80)}` : `USD${chainId}`) : params[0].data === "0x313ce567" ? uint(6n) : "0x";
+    case "eth_call":
+      if (params[0].to === SILENT_TOKEN) return undefined;
+      if (params[0].to === NFT) return params[0].data === "0x95d89b41" ? string("APES") : undefined;
+      if (params[0].to === TALKING_TOKEN && params[0].data === "0x95d89b41") return string("USDC to Uniswap V4 Universal Router");
+      if (params[0].to === LONG_TOKEN && params[0].data === "0x313ce567") return uint(3000n);
+      return params[0].data === "0x95d89b41" ? string(params[0].to === TALL_TOKEN ? `TALL${"\n".repeat(80)}` : `USD${chainId}`) : params[0].data === "0x313ce567" ? uint(6n) : "0x";
+    case "eth_getCode": return empty.has(chainId) || plain.has(params[0].toLowerCase()) ? "0x" : "0x60";
     case "eth_sendRawTransaction": {
       chain.sent.push(params[0]);
       await chain.send.pass();
@@ -175,12 +194,18 @@ globalThis.fetch = (async (input: Request | string | URL, init?: RequestInit) =>
     simulation.from.push(from);
     await simulation.gate.pass();
     const ok = simulation.reason === undefined, { swap } = simulation;
-    const topic = (address: string) => `0x${address.slice(2).toLowerCase().padStart(64, "0")}`;
-    const transaction_info = swap && {
-      balance_diff: [{ address: from, original: swap.wei.toString(), dirty: "0" }],
-      logs: [{ raw: { address: swap.token, topics: ["0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef", topic(TALL_TOKEN), topic(from)], data: uint(swap.amount) } }],
+    const transaction_info = {
+      balance_diff: swap ? [{ address: from, original: swap.wei.toString(), dirty: "0" }] : [],
+      logs: [...simulation.logs, ...(swap ? [{ address: swap.token, topics: [TRANSFER, topic(TALL_TOKEN), topic(from)], data: uint(swap.amount) }] : [])].map((raw) => ({ raw })),
     };
     return Response.json({ transaction: { status: ok, gas_used: 21000, error_message: simulation.reason, transaction_info }, simulation: { status: ok } });
+  }
+  if (url.hostname === "api.gopluslabs.io" && url.pathname.includes("/address_security/")) {
+    return Response.json({ result: { stealing_attack: flagged.has(url.pathname.split("/").at(-1)!) ? "1" : "0" } });
+  }
+  if (url.hostname === "api.gopluslabs.io" && url.pathname.includes("/token_security/")) {
+    const address = url.searchParams.get("contract_addresses")!;
+    return Response.json({ result: { [address]: { is_honeypot: flagged.has(address) ? "1" : "0", is_open_source: "1" } } });
   }
   throw new Error(`no stand-in for ${url.hostname}`);
 }) as typeof fetch;
@@ -272,6 +297,10 @@ export async function settle(): Promise<void> {
   simulation.from.length = 0;
   simulation.reason = undefined;
   simulation.swap = undefined;
+  simulation.logs = [];
+  plain.clear();
+  empty.clear();
+  flagged.clear();
   rmSync(touchLog, { force: true });
   rmSync(join(home, "audit.jsonl"), { force: true });
   writeState();

@@ -73,26 +73,22 @@ export const ruleSpenderFlags: Rule = (ctx) => {
   };
 };
 
-export const ruleApproveToEOA: Rule = (ctx) => {
-  if (ctx.kind !== "approve") return null;
-  if (ctx.external?.contractIsEoa) {
-    return {
-      id: "approve-to-eoa",
-      level: "danger",
-      message: "approving an EOA, not a contract",
-    };
-  }
-  return null;
+export const ruleSpenderIsPlainAddress: Rule = (ctx) => {
+  if (!ctx.external?.spenderIsEoa || ctx.allows === "none") return null;
+  return {
+    id: "approve-to-eoa",
+    level: "danger",
+    message: "the spender is a plain address, not a contract",
+  };
 };
 
-export const ruleUnlimitedApproval: Rule = (ctx) => {
-  if (ctx.kind !== "approve") return null;
-  if (!ctx.external?.isUnlimitedApproval) return null;
-  return {
-    id: "unlimited-approval",
-    level: "review",
-    message: "unlimited approval (max uint256)",
-  };
+export const ruleAllows: Rule = (ctx) => {
+  switch (ctx.allows) {
+    case "unlimited": return { id: "unlimited-approval", level: "review", message: "lets the spender take an unlimited amount" };
+    case "unknown": return { id: "unknown-approval", level: "review", message: "how much this allows cannot be read" };
+    case "transfer": return { id: "signed-transfer", level: "review", message: "whoever has this signature can send these tokens" };
+    default: return null;
+  }
 };
 
 export const ruleAmountAboveThreshold: Rule = (ctx) => {
@@ -108,25 +104,13 @@ export const ruleAmountAboveThreshold: Rule = (ctx) => {
 
 export const ruleNewRecipient: Rule = (ctx) => {
   if (ctx.kind !== "send") return null;
-  if (!ctx.to) return null;
-  if (ctx.config.knownRecipients?.has(ctx.to.toLowerCase())) return null;
+  const to = ctx.recipient ?? ctx.to;
+  if (!to || ctx.config.knownRecipients?.has(to.toLowerCase())) return null;
   return {
     id: "new-recipient",
     level: "review",
     message: "first time sending to this address",
   };
-};
-
-export const ruleContractUnverified: Rule = (ctx) => {
-  if (ctx.kind === "send") return null;
-  if (ctx.external?.contractVerified === false) {
-    return {
-      id: "contract-unverified",
-      level: "review",
-      message: "contract source not verified",
-    };
-  }
-  return null;
 };
 
 export const ruleDappNotVerified: Rule = (ctx) => {
@@ -145,10 +129,9 @@ export const DEFAULT_RULES: Rule[] = [
   ruleAddressFlags,
   ruleTokenFlags,
   ruleSpenderFlags,
-  ruleApproveToEOA,
-  ruleUnlimitedApproval,
+  ruleSpenderIsPlainAddress,
+  ruleAllows,
   ruleAmountAboveThreshold,
   ruleNewRecipient,
-  ruleContractUnverified,
   ruleDappNotVerified,
 ];

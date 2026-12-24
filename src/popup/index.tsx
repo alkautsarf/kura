@@ -1,7 +1,7 @@
 import { render, useKeyboard, useRenderer, useTerminalDimensions } from "@opentui/solid";
 import { createMemo, createSignal, Show, For, onCleanup, onMount } from "solid-js";
 import { bytesToHex } from "viem";
-import type { PendingRequest, RiskFinding, RiskLevel, RiskResult, SimulationResult } from "../core/types.ts";
+import type { Address, BalanceDiff, PendingRequest, RiskFinding, RiskLevel, RiskResult, SimulationResult } from "../core/types.ts";
 import type { SemanticTx } from "../core/decode-tx.ts";
 import { describeTypedData, sentAlong, typedDataChainId } from "../core/decode-tx.ts";
 import { messageBytes, messageText, showInvisible } from "../core/message.ts";
@@ -57,6 +57,9 @@ interface PopupProps {
   fetchFees: (chainId: number) => Promise<FeeData | null>;
   onDecide: (decision: "approve" | "reject") => Promise<void>;
   onGone: () => void;
+  // How long a new popup takes no approval. The one before it may just have
+  // gone, and the key was meant for that one.
+  settleMs?: number;
 }
 
 // Sign requests as text for the calldata views. Undefined for everything else,
@@ -143,10 +146,22 @@ function fmtAmt(raw: string | undefined, decimals: number): string {
     const whole = abs / div;
     const frac = abs % div;
     const fracStr = frac.toString().padStart(decimals, "0").replace(/0+$/, "");
+    const digits = whole.toString();
+    if (digits.length > 24) return `${sign}about ${digits[0]}.${digits.slice(1, 4)}e${digits.length - 1}`;
     return fracStr.length > 0 ? `${sign}${whole}.${fracStr}` : `${sign}${whole}`;
   } catch {
     return "?";
   }
+}
+
+function clip(text: string, width: number): string {
+  if (columns(text) <= width) return text;
+  let out = "";
+  for (const c of text) {
+    if (columns(out + c) > width - 3) break;
+    out += c;
+  }
+  return `${out}...`;
 }
 
 export function Popup(props: PopupProps) {
@@ -158,6 +173,7 @@ export function Popup(props: PopupProps) {
   const [calldataScroll, setCalldataScroll] = createSignal(0);
   const [fees, setFees] = createSignal<FeeData | null>(null);
   const renderer = useRenderer();
+  const opened = Date.now();
 
   // Fetch current network fee data (gas price + EIP-1559 fields) so we can
   // display gas cost in ETH alongside the gas units. One-shot fetch on mount.
@@ -215,7 +231,7 @@ export function Popup(props: PopupProps) {
     if (j === undefined) return;
     describeTypedData(j, d.request.chainId).then((s) => {
       if (s?.description) setTypedSummary(s.description);
-    }).catch(() => {});
+    }).catch(() => setTypedSummary("kura cannot describe this, read the raw data"));
   });
 
   const calldataText = (): string => {
@@ -236,9 +252,9 @@ export function Popup(props: PopupProps) {
       setCalldataScroll(0);
     } else if (inCalldata && key.name === "e") {
       setView(v === "expanded" ? "calldata" : "expanded");
-    } else if (inCalldata && (key.name === "j" || key.name === "down")) {
+    } else if (key.name === "j" || key.name === "down") {
       setCalldataScroll((s) => s + 1);
-    } else if (inCalldata && (key.name === "k" || key.name === "up")) {
+    } else if (key.name === "k" || key.name === "up") {
       setCalldataScroll((s) => Math.max(0, s - 1));
     } else if (inCalldata && key.name === "g") {
       setCalldataScroll(0);
@@ -249,6 +265,7 @@ export function Popup(props: PopupProps) {
         setTimeout(() => setStatus(""), 2000);
       });
     } else if (key.name === "a") {
+      if (Date.now() - opened < (props.settleMs ?? 800)) return void setStatus("just opened, press [a] again");
       setBusy(true);
       setStatus("awaiting Touch ID...");
       props.onDecide("approve").catch((e) => setStatus(`error: ${e.message}`));
@@ -397,6 +414,7 @@ function NormalView(props: NormalViewProps) {
           chainSymbol={props.chainSymbol}
           chainNoSim={props.chainNoSim}
           around={around()}
+          scroll={props.calldataScroll}
         />
       </Show>
       <Show when={props.view === "calldata"}>
@@ -470,6 +488,7 @@ function OutcomeView(props: {
   chainSymbol: string;
   chainNoSim: boolean;
   around: number;
+  scroll: number;
 }) {
   const isConnect = props.kind === "connect";
   const isSign = props.kind === "personal_sign" || props.kind === "eth_signTypedData_v4";
@@ -487,7 +506,7 @@ function OutcomeView(props: {
         <BatchOutcome payload={props.payload} />
       </Show>
       <Show when={isTx}>
-        <TxOutcome semantic={props.semantic} sim={props.sim} payload={props.payload} enriched={props.enriched} fees={props.fees} chainSymbol={props.chainSymbol} chainNoSim={props.chainNoSim} />
+        <TxOutcome semantic={props.semantic} sim={props.sim} payload={props.payload} enriched={props.enriched} fees={props.fees} chainSymbol={props.chainSymbol} chainNoSim={props.chainNoSim} around={props.around} scroll={props.scroll} />
       </Show>
     </box>
   );
@@ -558,8 +577,19 @@ function TxOutcome(props: {
   fees: FeeData | null;
   chainSymbol: string;
   chainNoSim: boolean;
+  around: number;
+  scroll: number;
 }) {
+  const size = useTerminalDimensions();
   const along = () => sentAlong(props.semantic, props.payload.value, props.chainSymbol);
+  // The rows above and below the balance.
+  const beside = () => {
+    const s = props.semantic;
+    const rows = (text: string, before = 0) => wrapLines(text, Math.max(10, size().width - 2 - before)).length;
+    const amount = s?.token && ["approve", "transfer", "transferFrom", "permit"].includes(s.kind);
+    return (along() ? 1 : 0) + (s ? rows(s.description) : 1) + (s?.contract ? 2 : 0) + (s?.fnSignature ? rows(s.fnSignature, 10) : 0)
+      + (amount ? 1 : 0) + (s?.spender ? 1 : 0) + (s?.recipient && s.kind !== "transferFrom" ? 1 : 0) + (props.sim?.gasUsed ? 2 : 0) + 1;
+  };
   return (
     <box flexDirection="column">
       <Show when={along()}>
@@ -627,7 +657,7 @@ function TxOutcome(props: {
         </Show>
       </Show>
 
-      <BalanceBox sim={props.sim} semantic={props.semantic} payload={props.payload} enriched={props.enriched} chainNoSim={props.chainNoSim} />
+      <BalanceBox sim={props.sim} semantic={props.semantic} payload={props.payload} enriched={props.enriched} chainNoSim={props.chainNoSim} rows={Math.max(1, size().height - props.around - beside())} scroll={props.scroll} />
 
       <Show when={props.sim?.gasUsed}>
         <GasLine gasUsed={props.sim!.gasUsed!} fees={props.fees} chainSymbol={props.chainSymbol} />
@@ -685,14 +715,36 @@ function BalanceBox(props: {
   payload: Record<string, unknown>;
   enriched: boolean;
   chainNoSim: boolean;
+  rows: number;
+  scroll: number;
 }) {
   const diffs = () => props.sim?.diffs ?? [];
   const outDiffs = () => diffs().filter((d) => d.delta.startsWith("-"));
   const inDiffs = () => diffs().filter((d) => !d.delta.startsWith("-") && d.delta !== "0");
   const hasDiffs = () => outDiffs().length > 0 || inDiffs().length > 0;
+  // What does not fit is counted, what goes out first.
+  const from = () => Math.max(0, Math.min(props.scroll, outDiffs().length + inDiffs().length - props.rows));
+  const shownOut = () => outDiffs().slice(from(), from() + props.rows);
+  const shownIn = () => inDiffs().slice(Math.max(0, from() - outDiffs().length), Math.max(0, from() + props.rows - outDiffs().length));
+  // One row each, whatever a token calls itself; its address stays readable.
+  const size = useTerminalDimensions();
+  const row = (d: BalanceDiff) => {
+    const which = /^0x[0-9a-fA-F]{40}$/.test(d.token) ? `  (${fmtAddr(d.token as Address, 4)})` : "";
+    const usd = d.usd ? `  ($${d.delta.startsWith("-") ? "-" : ""}${Math.abs(d.usd).toFixed(2)})` : "";
+    return { what: clip(`${d.delta.startsWith("-") ? "" : "+"}${fmtAmt(d.delta, d.decimals)} ${d.symbol}`, Math.max(12, size().width - 9 - which.length - usd.length)), rest: which + usd };
+  };
+  const hidden = () => {
+    const out = outDiffs().length - shownOut().length, inn = inDiffs().length - shownIn().length;
+    return [out > 0 ? `${out} more out` : "", inn > 0 ? `${inn} more in` : ""].filter(Boolean).join(", ");
+  };
   return (
     <box marginTop={1} flexDirection="column">
-      <text fg={COLORS.label} flexShrink={0}>predicted balance</text>
+      <box flexDirection="row" flexShrink={0}>
+        <text fg={COLORS.label}>predicted balance</text>
+        <Show when={hidden()}>
+          <text fg={COLORS.warn} attributes={1}>{`  ${hidden()}, [j/k] scroll`}</text>
+        </Show>
+      </box>
       <Show
         when={hasDiffs()}
         fallback={
@@ -713,25 +765,21 @@ function BalanceBox(props: {
           </Show>
         }
       >
-        <For each={outDiffs()}>
+        <For each={shownOut()}>
           {(d) => (
             <box flexDirection="row" flexShrink={0}>
               <text fg={COLORS.bad}>  OUT  </text>
-              <text fg={COLORS.bad}>{fmtAmt(d.delta, d.decimals)} {d.symbol}</text>
-              <Show when={d.usd}>
-                <text fg={COLORS.label}>  ($-{Math.abs(d.usd!).toFixed(2)})</text>
-              </Show>
+              <text fg={COLORS.bad}>{row(d).what}</text>
+              <text fg={COLORS.label}>{row(d).rest}</text>
             </box>
           )}
         </For>
-        <For each={inDiffs()}>
+        <For each={shownIn()}>
           {(d) => (
-            <box flexDirection="row">
+            <box flexDirection="row" flexShrink={0}>
               <text fg={COLORS.ok}>  IN   </text>
-              <text fg={COLORS.ok}>+{fmtAmt(d.delta, d.decimals)} {d.symbol}</text>
-              <Show when={d.usd}>
-                <text fg={COLORS.label}>  (${d.usd!.toFixed(2)})</text>
-              </Show>
+              <text fg={COLORS.ok}>{row(d).what}</text>
+              <text fg={COLORS.label}>{row(d).rest}</text>
             </box>
           )}
         </For>

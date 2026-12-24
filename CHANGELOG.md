@@ -5,6 +5,31 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.3] - 2026-12-24
+
+### Added
+- Permit2 signatures say who may spend or take which tokens, and how much. Permit2 is known by its address, whatever name the data gives.
+- Signatures that send tokens themselves (EIP-3009) show the amount and the receiver.
+- `setApprovalForAll`, `increaseAllowance` and Permit2's own `approve` are shown as the approvals they are.
+- Approvals and permits that are unlimited or as good as, or whose amount cannot be read, are marked for review. A spender that is a plain address, or that GoPlus knows for stealing, is marked as a danger.
+- "First time sending to this address" also covers tokens, and stays away for addresses that were sent to before.
+- NFTs that leave or enter the wallet are in the predicted balance (ERC-721 and ERC-1155).
+- The release runs the tests, with the Bun that builds it.
+
+### Changed
+- When more leaves the wallet than the popup has room for, it says how much more, and `j`/`k` scroll through it. Every asset has one row, with the short address of its contract. Touch ID names two assets that go out and counts the rest, also when the call says it does something else.
+- A popup that just opened takes no approval for 0.8 seconds: the key may have been meant for the one before it.
+- "Wrap" and "Unwrap" are only said of the wrapped coins kura knows. Any other contract with a `deposit` function shows as a call that sends ETH.
+- Typed data whose values are not what its types say, and calldata that is not hex, are refused.
+- Names that a token or a site gives itself are in quotes when they could be read as part of a sentence.
+
+### Fixed
+- Typed data whose types nest without end, or that has many fields and items, no longer freezes the popup.
+- Tokens without decimals keep their name. The history no longer guesses the decimals of a swapped token.
+- Calldata in capital letters is decoded like any other.
+- A swap that is paid in ETH names the amount once on Touch ID.
+- Zero-width characters are written out too, and emoji in messages stay as they are.
+
 ## [0.2.2] - 2026-12-24
 
 ### Added
@@ -113,6 +138,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `encodeErc20Transfer(to, amount)` extracted to `core/decode-tx.ts`; CLI and TUI now share one ERC20 transfer encoder.
 - `DEFAULT_HOT_CAPABILITIES` constant + `mergeChains(hot)` helper added to `core/chains.ts` so CLI and TUI add flows can't drift on capability defaults.
 
+[0.2.3]: https://github.com/alkautsarf/kura/releases/tag/v0.2.3
 [0.2.2]: https://github.com/alkautsarf/kura/releases/tag/v0.2.2
 [0.2.1]: https://github.com/alkautsarf/kura/releases/tag/v0.2.1
 [0.2.0]: https://github.com/alkautsarf/kura/releases/tag/v0.2.0

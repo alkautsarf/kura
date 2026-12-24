@@ -11,7 +11,7 @@ export function messageBytes(message: string): Uint8Array {
 // the blank Braille cell.
 const INVISIBLE = /[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\u2028\u2029\u2800]/gu;
 // Within an emoji two of them only choose how it is drawn.
-const IN_EMOJI = /(?<=\p{Extended_Pictographic}\p{Emoji_Modifier}?)(?:\ufe0f(?:\u200d(?=\p{Extended_Pictographic}))?|\u200d(?=\p{Extended_Pictographic}))/gu;
+const EMOJI = /\p{Extended_Pictographic}\p{Emoji_Modifier}?\ufe0f?(?:\u200d\p{Extended_Pictographic}\p{Emoji_Modifier}?\ufe0f?)*|[0-9#*]\ufe0f\u20e3/gu;
 
 // The text with those written out (\u202e), apart from line breaks and tabs.
 export function showInvisible(text: string): string {
@@ -23,7 +23,7 @@ export function showInvisible(text: string): string {
     });
   let out = "";
   let from = 0;
-  for (const m of text.matchAll(IN_EMOJI)) {
+  for (const m of text.matchAll(EMOJI)) {
     out += escaped(text.slice(from, m.index)) + m[0];
     from = m.index + m[0].length;
   }

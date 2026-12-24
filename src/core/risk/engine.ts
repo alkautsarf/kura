@@ -1,3 +1,4 @@
+import type { Allows } from "../decode-tx.ts";
 import type { Address, RiskFinding, RiskLevel, RiskResult, SimulationResult } from "../types.ts";
 
 export interface RiskContext {
@@ -10,15 +11,17 @@ export interface RiskContext {
   origin?: string;
   amountUsd?: number;
   simulation?: SimulationResult;
+  // What an approval or a permit lets its spender take.
+  allows?: Allows;
+  // Who gets the coin or the tokens of a send.
+  recipient?: Address;
   external?: {
     phishing?: "safe" | "blocked" | "fuzzy";
     dappVerified?: boolean;
     addressFlags?: string[];
     tokenFlags?: string[];
     spenderFlags?: string[];
-    isUnlimitedApproval?: boolean;
-    contractIsEoa?: boolean;
-    contractVerified?: boolean;
+    spenderIsEoa?: boolean;
   };
   config: {
     safeThresholdUsd: number;

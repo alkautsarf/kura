@@ -13,10 +13,11 @@ import { loadAllChains, getKnownChain, reloadHotChains } from "../core/chains.ts
 import { claim, decide, enqueue, enrich, get, list as listPending, reset as resetPending, withdraw, type Decision } from "./requests.ts";
 import { recentEvents, sseStream, subscribe } from "./events.ts";
 import { readAudit, logAudit } from "../core/audit-log.ts";
+import { fmtAddr } from "../cli/format.ts";
 import { buildPortfolio, buildPortfolioAll } from "../core/portfolio.ts";
 import { fetchActivity, archiveHead } from "../core/history.ts";
 import { decodeCalldata } from "../core/decode.ts";
-import { describeTx, sentAlong, type SemanticTx } from "../core/decode-tx.ts";
+import { describeTx, describeTypedData, sentAlong, typedDataChainId, typedDataProblem, type SemanticTx } from "../core/decode-tx.ts";
 import { simulate } from "../core/sim.ts";
 import { fmtCompact } from "../core/format-amount.ts";
 import { resolve as resolveName } from "../core/resolve.ts";
@@ -315,6 +316,17 @@ export const handleRequestsCreate: JsonHandler = async (req) => {
     return badRequest("kind, chainId, source required");
   }
   body.payload ??= {};
+  // The same bytes can be written in more than one way: everything from here on
+  // sees one of them.
+  if (body.payload.data !== undefined && body.payload.data !== null) {
+    const data = String(body.payload.data).toLowerCase() || "0x";
+    if (!/^0x[0-9a-f]*$/.test(data) || data.length % 2) return badRequest("data is not hex");
+    body.payload.data = data as `0x${string}`;
+  }
+  if (body.kind === "eth_signTypedData_v4") {
+    const problem = typedDataProblem((body.payload.params as unknown[] | undefined)?.[1]);
+    if (problem) return badRequest(problem);
+  }
   if (!speaksForItself(req, body)) {
     return json({ error: "a page can only ask for its own origin" }, { status: 403 });
   }
@@ -371,7 +383,10 @@ export const handleRequestsCreate: JsonHandler = async (req) => {
   const preprocessPromise = (async () => {
     const cfg = await getConfig();
     const [simulation, semantic] = await Promise.all([simPromise, semanticPromise]);
-    const riskKind = mapRiskKind(body.kind, data);
+    const typed = body.kind === "eth_signTypedData_v4"
+      ? await describeTypedData((body.payload.params as unknown[] | undefined)?.[1], body.chainId).catch(() => ({ allows: "unknown" as const, spender: undefined }))
+      : undefined;
+    const riskKind = semantic?.kind === "approve" ? "approve" : semantic?.kind === "transfer" ? "send" : mapRiskKind(body.kind, data);
     const risk = await assess({
       kind: riskKind,
       chainId: body.chainId,
@@ -381,7 +396,11 @@ export const handleRequestsCreate: JsonHandler = async (req) => {
       value,
       origin: body.origin ?? sourceToOrigin(body.source),
       simulation,
-      config: { safeThresholdUsd: cfg.safeThresholdUsd },
+      allows: typed?.allows ?? semantic?.allows,
+      spender: typed?.spender ?? semantic?.spender?.address,
+      spenderChainId: typed && typedDataChainId((body.payload.params as unknown[] | undefined)?.[1]),
+      recipient: riskKind === "send" ? semantic?.recipient?.address : undefined,
+      config: { safeThresholdUsd: cfg.safeThresholdUsd, knownRecipients: riskKind === "send" ? await sentToBefore() : undefined },
     }).catch(() => ({ level: "review" as const, findings: [] }));
     enrich(pending.id, { risk });
     return { simulation, risk, semantic };
@@ -427,7 +446,7 @@ async function fulfil(
       // Touch ID prompt. Typically preprocess completes well before the user
       // approves, so this is a no-op await.
       const meta = await preprocessPromise;
-      const { text: action, coin } = enrichedDescription(meta.semantic, meta.simulation);
+      const { text: action, coin } = enrichedDescription(meta.semantic, meta.simulation, weiOf(body.payload.value));
       const along = coin !== undefined && coin === weiOf(body.payload.value)
         ? undefined
         : sentAlong(meta.semantic, body.payload.value, getKnownChain(body.chainId)?.symbol ?? "ETH");
@@ -440,6 +459,7 @@ async function fulfil(
         value: body.payload.value,
         gas: body.payload.gas,
         description,
+        recipient: meta.semantic?.recipient?.address,
       }, guard);
       return json({ ...result, txHash });
     } catch (err) {
@@ -522,34 +542,50 @@ async function fulfil(
 function enrichedDescription(
   semantic: SemanticTx | undefined,
   simulation: SimulationResult | undefined,
+  value: bigint | undefined,
 ): { text?: string; coin?: bigint } {
   if (!semantic) return {};
-  // For decoders that already know amounts (approve/transfer/swapExact*), the
-  // existing description is already specific.
-  if (
-    semantic.kind === "approve" ||
-    semantic.kind === "transfer" ||
-    semantic.kind === "transferFrom" ||
-    semantic.kind === "swap" ||
-    semantic.kind === "permit" ||
-    semantic.kind === "deposit" ||
-    semantic.kind === "withdraw" ||
-    semantic.kind === "native_send"
-  ) {
-    return { text: semantic.description };
-  }
-  // For execute/multicall/contract on routers, infer amounts from sim diffs.
-  if (!simulation?.ok || !simulation.diffs || simulation.diffs.length < 2) {
-    return { text: semantic.description };
-  }
-  const out = simulation.diffs.find((d) => d.delta.startsWith("-"));
-  const inn = simulation.diffs.find((d) => !d.delta.startsWith("-") && d.delta !== "0");
-  if (!out || !inn) return { text: semantic.description };
-  const venue = semantic.contract?.label ? ` on ${semantic.contract.label}` : "";
-  return {
-    text: `Swap ${fmtCompact(out.delta.slice(1), out.decimals)} ${out.symbol} for ~${fmtCompact(inn.delta, inn.decimals)} ${inn.symbol}${venue}`,
-    coin: out.token === "native" ? -(weiOf(out.delta) ?? 0n) : undefined,
+  // The called contract decides the order of the diffs and what it calls itself,
+  // so what a description does not cover is counted.
+  const diffs = simulation?.ok ? simulation.diffs : [];
+  const out = diffs.filter((d) => d.delta.startsWith("-"));
+  const goes = (list: typeof out) => {
+    const named = list.slice(0, 2);
+    const native = named.find((d) => d.token === "native");
+    return {
+      words: named.map((d) => `${fmtCompact(d.delta.slice(1), d.decimals)} ${d.symbol}`).join(" + ")
+        + (list.length > named.length ? ` + ${list.length - named.length} more` : ""),
+      coin: native && -(weiOf(native.delta) ?? 0n),
+    };
   };
+  // Decoders that already know amounts (approve/transfer/swapExact*) are
+  // specific. The rest is read from the simulation.
+  const known = ["approve", "transfer", "transferFrom", "swap", "permit", "deposit", "withdraw", "native_send"].includes(semantic.kind);
+  if (known) {
+    const said = [semantic.kind === "approve" || semantic.kind === "permit" ? undefined : semantic.token, semantic.tokenIn];
+    const besides = out.filter((d) => {
+      const amount = -(weiOf(d.delta) ?? 0n);
+      if (d.token === "native" && amount === value) return false; // said on its own
+      return !said.some((t) => t && (t.address?.toLowerCase() ?? "native") === d.token && amount <= BigInt(t.amountRaw ?? 0));
+    });
+    if (!besides.length) return { text: semantic.description };
+    const { words, coin } = goes(besides);
+    return { text: `${semantic.description}, and ${words} ${besides.length > 1 ? "go" : "goes"} out`, coin };
+  }
+  const inn = diffs.find((d) => !d.delta.startsWith("-") && d.delta !== "0");
+  if (!out.length) return { text: semantic.description };
+  const { words, coin } = goes(out);
+  if (!inn) return { text: `${semantic.description}, ${words} ${out.length > 1 ? "go" : "goes"} out`, coin };
+  const venue = semantic.contract?.label ? ` on ${semantic.contract.label}` : "";
+  // A token gives itself its name: the address tells a false one from the real.
+  const which = /^0x[0-9a-f]{40}$/.test(inn.token) ? ` (${fmtAddr(inn.token as Address, 4)})` : "";
+  return { text: `Swap ${words} for ~${fmtCompact(inn.delta, inn.decimals)} ${inn.symbol}${which}${venue}`, coin };
+}
+
+// Where the wallets sent something before, from the log of what was signed.
+async function sentToBefore(): Promise<Set<string>> {
+  const events = await readAudit({ type: "tx_signed" }).catch(() => []);
+  return new Set(events.map((e) => String(e.payload.recipient ?? e.payload.to ?? "").toLowerCase()));
 }
 
 function weiOf(value: unknown): bigint | undefined {

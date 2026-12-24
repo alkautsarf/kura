@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { ask, grant, settle, simulation, startDaemon, TALL_TOKEN, until, wallets, writeState } from "../testing/stand-ins.ts";
+import { ask, empty, flagged, grant, NFT, plain, settle, simulation, startDaemon, TALL_TOKEN, topic, TRANSFER, until, wallets, writeState } from "../testing/stand-ins.ts";
 import { testRender } from "@opentui/solid";
 import { stringToHex } from "viem";
 import { encodeErc20Transfer } from "../core/decode-tx.ts";
@@ -13,7 +13,7 @@ let open: Awaited<ReturnType<typeof testRender>> | undefined;
 afterEach(() => { open?.renderer.destroy(); open = undefined; });
 
 // The popup of a request in the daemon, drawn into memory.
-async function show(body: Parameters<typeof ask>[0], size = { width: 110, height: 34 }) {
+async function show(body: Parameters<typeof ask>[0], size = { width: 110, height: 34 }, settleMs = 0) {
   const request = await ask(body);
   const { base, init } = await startDaemon();
   const load = () => fetchRequest(`${base}/requests/${request.id}`, init);
@@ -27,6 +27,7 @@ async function show(body: Parameters<typeof ask>[0], size = { width: 110, height
       fetchFees={async () => null}
       onDecide={async (d) => { seen.decided.push(d); }}
       onGone={() => { seen.gone += 1; }}
+      settleMs={settleMs}
     />
   ), size);
   const screen = async () => { await open!.renderOnce(); return open!.captureCharFrame(); };
@@ -132,6 +133,136 @@ describe("a message", () => {
     expect(out.split("\n").map((l) => l.trim()).join("\n")).toContain("sign request:\none\n\n\nfour\nfive\n");
     expect(out).not.toContain("more line");
   });
+});
+
+test("a popup that just opened takes no approval: the key may have been meant for the one before", async () => {
+  const p = await show(message(stringToHex("hello")), undefined, 400);
+  expect(await p.press("a")).toContain("just opened, press [a] again");
+  expect(p.seen.decided).toEqual([]);
+  await Bun.sleep(450);
+  await p.press("a");
+  expect(p.seen.decided).toEqual(["approve"]);
+});
+
+describe("the risk", () => {
+  const SPENDER = "0x00000000000000000000000000000000000000dd";
+  const permit = (value: string) => typed({
+    domain: { name: "Test USD", chainId: 8453, verifyingContract: TOKEN },
+    types: { Permit: [{ name: "spender", type: "address" }, { name: "value", type: "uint256" }] },
+    primaryType: "Permit",
+    message: { spender: SPENDER, value },
+  });
+  const approve = (amount: bigint) => ({ kind: "eth_sendTransaction", payload: { to: TOKEN, data: `0x095ea7b3${topic(SPENDER).slice(2)}${amount.toString(16).padStart(64, "0")}` } });
+  const send = { kind: "eth_sendTransaction", payload: { to: TOKEN, data: encodeErc20Transfer(SPENDER, 1_000_000n) } };
+  const all = { kind: "eth_sendTransaction", payload: { to: NFT, data: `0xa22cb465${topic(SPENDER).slice(2)}${"1".padStart(64, "0")}` } };
+  const frame = async (body: Parameters<typeof show>[0], text: string) => {
+    const p = await show(body);
+    let out = "";
+    await until(async () => (out = await p.screen()).includes(text), text);
+    return out;
+  };
+  for (const [name, body, id, level] of [
+    ["of a permit without a limit", permit((2n ** 256n - 1n).toString()), "unlimited-approval", "REVIEW"],
+    ["of a permit next to it", permit((2n ** 256n - 2n).toString()), "unlimited-approval", "REVIEW"],
+    ["of a permit whose amount cannot be read", permit("much"), "unknown-approval", "REVIEW"],
+    ["of an approval of 160 bits", approve(2n ** 160n - 1n), "unlimited-approval", "REVIEW"],
+    ["of a whole NFT collection", all, "unlimited-approval", "REVIEW"],
+    ["of tokens for a new address", send, "new-recipient", "REVIEW"],
+  ] as const) {
+    test(name, async () => expect(await frame(body, id)).toContain(`[${level}]`));
+  }
+
+  test("of a spender that is a plain address, or known for stealing", async () => {
+    for (const body of [permit("5"), approve(5n), all]) {
+      plain.add(SPENDER);
+      expect(await frame(body, "approve-to-eoa")).toContain("[DANGER]");
+      plain.clear();
+      flagged.add(SPENDER);
+      expect(await frame(body, "spender-flagged")).toContain("[DANGER]");
+      await settle();
+    }
+  });
+
+  test("of a spender is that on the chain of the signature", async () => {
+    empty.add(1);
+    expect(await frame({ ...permit("5"), chainId: 1 }, "[OK]")).not.toContain("approve-to-eoa");
+    await settle();
+    empty.add(8453);
+    expect(await frame({ ...permit("5"), chainId: 1 }, "approve-to-eoa")).toContain("[DANGER]");
+  });
+
+  test("of a token that is a trap, also when it is sent", async () => {
+    flagged.add(TOKEN);
+    expect(await frame(send, "token-flagged")).toContain("[DANGER]");
+  });
+
+  test("of an address that was sent to before", async () => {
+    const r = await ask(send);
+    await r.decide("approve");
+    expect((await r.answer).txHash).toBeString();
+    expect(await frame(send, "[OK]")).not.toContain("new-recipient");
+  });
+});
+
+test("an NFT that leaves the wallet is shown, whichever way its contract says so", async () => {
+  const me = wallets.main.address, word = (n: bigint) => n.toString(16).padStart(64, "0");
+  simulation.logs = [
+    { address: NFT, topics: [TRANSFER, topic(me), topic(TOKEN), `0x${word(1234n)}`] },
+    { address: NFT, topics: ["0xc3d58168c5ae7397731d063d5bbf3d657854427343f4c083240f7aacaa2d0f62", topic(TOKEN), topic(me), topic(TOKEN)], data: `0x${word(77n)}${word(3n)}` },
+    { address: NFT, topics: ["0x4a39dc06d4c0dbc64b70af90fd698a233a518aa5d07e595d983b8c0526c8f7fb", topic(TOKEN), topic(TOKEN), topic(me)], data: `0x${[64n, 128n, 1n, 88n, 1n, 2n].map(word).join("")}` },
+    { address: NFT, topics: ["0xc3d58168c5ae7397731d063d5bbf3d657854427343f4c083240f7aacaa2d0f62", topic(TOKEN), topic(me), topic(TOKEN)], data: "0x12" },
+  ];
+  const p = await show({ kind: "eth_sendTransaction", payload: { to: TOKEN, data: "0x4e71d92d" } });
+  let out = "";
+  await until(async () => (out = await p.screen()).includes("OUT"), "what goes out");
+  for (const row of ["OUT -1 APES #1234", "OUT -3 APES #77", "IN +2 APES #88"]) expect(out.replace(/ +/g, " ")).toContain(row);
+});
+
+test("what goes out and does not fit is counted, and can be read", async () => {
+  const request = { id: "abcdef01", kind: "eth_sendTransaction" as const, source: "shim:https://dapp.example", chainId: 8453, createdAt: 0, payload: { to: TOKEN }, wallet: { name: "main", address: wallets.main.address, granted: false } };
+  const diffs = [...Array.from({ length: 30 }, (_, i) => ({ token: `0x${i}`, symbol: "JUNK", decimals: 0, delta: "-1" })), { token: TOKEN, symbol: "USDC", decimals: 6, delta: "-5000000000" }, { token: "0xff", symbol: "GIFT", decimals: 0, delta: "1" }];
+  const semantic = { kind: "contract" as const, description: "Call claim on 0x0000...00cc", selector: "0x4e71d92d" as const, contract: { address: TOKEN as `0x${string}` } };
+  const detail = { request, semantic, simulation: { ok: true, diffs, gasUsed: "21000" }, risk: { level: "safe" as const, findings: [] }, enriched: true };
+  for (const height of [20, 24, 34]) {
+    open = await testRender(() => <Popup initial={detail} fetchLatest={async () => null} fetchFees={async () => null} onDecide={async () => {}} onGone={() => {}} />, { width: 100, height });
+    const screen = async () => { await open!.renderOnce(); return open!.captureCharFrame(); };
+    let out = await screen();
+    const junk = () => out.split("JUNK").length - 1;
+    expect(junk()).toBeGreaterThan(0);
+    expect(out).toContain(`${31 - junk()} more out, 1 more in, [j/k] scroll`);
+    for (const text of ["wallet main", "Call claim", "gas", "[OK]", "[a] approve"]) expect(out).toContain(text);
+    for (let i = 0; i < 40; i++) open.mockInput.pressKey("j");
+    await Bun.sleep(30);
+    let seen = "";
+    for (let i = 0; i < 6; i++) {
+      seen += await screen();
+      open.mockInput.pressKey("k");
+      await Bun.sleep(10);
+    }
+    expect(seen).toContain("+1 GIFT");
+    open.renderer.destroy();
+    open = undefined;
+  }
+});
+
+test("a balance row is one row, whatever its token calls itself, and has its address", async () => {
+  const request = { id: "abcdef01", kind: "eth_sendTransaction" as const, source: "shim:https://dapp.example", chainId: 8453, createdAt: 0, payload: { to: TOKEN }, wallet: { name: "main", address: wallets.main.address, granted: false } };
+  const diffs = [
+    ...Array.from({ length: 3 }, () => ({ token: "0x00000000000000000000000000000000000000c1", symbol: "x".repeat(40), decimals: 255, delta: "-1" })),
+    { token: "0x00000000000000000000000000000000000000c2", symbol: "BIG", decimals: 0, delta: `-${"9".repeat(77)}` },
+    { token: TOKEN, symbol: "USDC", decimals: 6, delta: "-5000000000", usd: 5000 },
+  ];
+  for (const width of [60, 120]) {
+    open = await testRender(() => <Popup initial={{ request, simulation: { ok: true, diffs }, risk: { level: "safe" as const, findings: [] }, enriched: true }} fetchLatest={async () => null} fetchFees={async () => null} onDecide={async () => {}} onGone={() => {}} />, { width, height: 24 });
+    await open.renderOnce();
+    const out = open.captureCharFrame().split("\n").filter((l) => l.includes("OUT"));
+    expect(out).toHaveLength(5);
+    expect(out[4]!.replace(/ +/g, " ")).toContain("OUT -5000 USDC (0x0000...00cc) ($-5000.00)");
+    expect(out[3]).toContain("about 9.999e76 BIG");
+    for (const row of out.slice(0, 3)) expect(row).toContain("(0x0000...00c1)");
+    open.renderer.destroy();
+    open = undefined;
+  }
 });
 
 test("the popup names the wallet that signs", async () => {

@@ -7,8 +7,9 @@ import { withTimeout } from "./promise.ts";
 import { shortName } from "./message.ts";
 
 export interface TokenMeta {
-  symbol: string;
-  decimals: number;
+  // Both undefined when nobody tells: an NFT has no decimals.
+  symbol?: string;
+  decimals?: number;
   name?: string;
 }
 
@@ -31,11 +32,16 @@ export async function getTokenMeta(
   if (inflight) return inflight;
   const promise = (async () => {
     try {
-      const found = (await alchemyMeta(chainId, address)) ?? (await onchainMeta(chainId, address));
-      const result = found && { ...found, symbol: shortName(String(found.symbol)) };
+      let found = await alchemyMeta(chainId, address);
+      // Without its decimals an amount cannot be written: ask the token itself.
+      if (found?.decimals === undefined) {
+        const own = await onchainMeta(chainId, address);
+        if (own) found = { ...found, symbol: found?.symbol ?? own.symbol, decimals: own.decimals };
+      }
+      const result = found && { ...found, symbol: tokenName(found.symbol) };
       META_CACHE.set(key, result);
-      // Nothing found may only mean that nobody answered in time.
-      if (!result) setTimeout(() => META_CACHE.delete(key), 60_000).unref();
+      // Something missing may only mean that nobody answered in time.
+      if (result?.decimals === undefined) setTimeout(() => META_CACHE.delete(key), 60_000).unref();
       return result;
     } finally {
       META_INFLIGHT.delete(key);
@@ -43,6 +49,21 @@ export async function getTokenMeta(
   })();
   META_INFLIGHT.set(key, promise);
   return promise;
+}
+
+// The symbol a token gives itself stands in sentences about money. One that
+// could be read as part of the sentence is put in quotes.
+export function quoted(name: string): string {
+  return /[\s,;:]/.test(name) ? `"${name.replaceAll('"', "'")}"` : name;
+}
+function tokenName(symbol: string | undefined): string | undefined {
+  return symbol ? quoted(shortName(symbol, 24)) || undefined : undefined;
+}
+
+// More than any real token has: its amounts would be a wall of zeros.
+const MOST_DECIMALS = 36;
+function saneDecimals(n: unknown): number | undefined {
+  return typeof n === "number" && Number.isInteger(n) && n >= 0 && n <= MOST_DECIMALS ? n : undefined;
 }
 
 async function alchemyMeta(chainId: number, address: Address): Promise<TokenMeta | null> {
@@ -63,9 +84,9 @@ async function alchemyMeta(chainId: number, address: Address): Promise<TokenMeta
     if (!resp.ok) return null;
     const j = (await resp.json()) as { result?: { name?: string; symbol?: string; decimals?: number } };
     const r = j.result;
-    // Without its decimals an amount cannot be written: ask the token itself.
-    if (typeof r?.decimals !== "number") return null;
-    return { symbol: r.symbol ?? "?", decimals: r.decimals, name: r.name };
+    const found = { symbol: r?.symbol ? String(r.symbol) : undefined, decimals: saneDecimals(r?.decimals), name: r?.name };
+    // For a contract it does not know, Alchemy answers with empty fields.
+    return found.symbol === undefined && found.decimals === undefined ? null : found;
   } catch {
     return null;
   }
@@ -74,11 +95,15 @@ async function alchemyMeta(chainId: number, address: Address): Promise<TokenMeta
 async function onchainMeta(chainId: number, address: Address): Promise<TokenMeta | null> {
   try {
     const client = await getClient(chainId);
-    const [symbol, decimals] = await Promise.all([
+    const [symbol, decimals] = await Promise.allSettled([
       withTimeout(client.readContract({ address, abi: erc20Abi, functionName: "symbol" }), 1500, "symbol() timeout"),
       withTimeout(client.readContract({ address, abi: erc20Abi, functionName: "decimals" }), 1500, "decimals() timeout"),
     ]);
-    return { symbol: String(symbol), decimals: Number(decimals) };
+    if (symbol.status === "rejected" && decimals.status === "rejected") return null;
+    return {
+      symbol: symbol.status === "fulfilled" ? String(symbol.value) : undefined,
+      decimals: decimals.status === "fulfilled" ? saneDecimals(Number(decimals.value)) : undefined,
+    };
   } catch {
     return null;
   }
@@ -124,6 +149,19 @@ const PER_CHAIN_LABELS: Record<number, Record<string, string>> = {
   },
 };
 
+// The contracts that turn a chain's own coin into a token and back.
+const WRAPPED: Record<number, string> = {
+  1: "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+  8453: "0x4200000000000000000000000000000000000006",
+  42161: "0x82af49447d8a07e3bd95bd0d56f35241523fbab1",
+  56: "0xbb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c",
+  143: "0x3bd359c1119da7da1d913d1c4d2b7c461115433a",
+  11155111: "0xfff9976782d46cc05630d1f6ebab18b2324d6b14",
+};
+export function isWrappedCoin(chainId: number, address: Address): boolean {
+  return WRAPPED[chainId] === address.toLowerCase();
+}
+
 export function getContractLabel(chainId: number, address: Address): string | null {
   const lower = address.toLowerCase();
   return SAME_ON_ALL_CHAINS[lower] ?? PER_CHAIN_LABELS[chainId]?.[lower] ?? null;
@@ -138,6 +176,10 @@ export function isPermit2(address: Address): boolean {
 // uint128/uint96 in some custom permit shapes. Treat any of these as
 // "unlimited" so the popup + Touch ID don't render a 40-digit number.
 const MAX_APPROVAL_WIDTHS = [256n, 160n, 128n, 96n].map((w) => 2n ** w - 1n);
-export function isMaxApproval(amount: bigint): boolean {
-  return MAX_APPROVAL_WIDTHS.includes(amount);
+// An amount next to the largest one, or of more tokens than there are, lets go
+// just as much.
+export function isUnlimited(amount: bigint, decimals?: number): boolean {
+  if (MAX_APPROVAL_WIDTHS.includes(amount)) return true;
+  // Without decimals it may be the number of an NFT, and those are any size.
+  return decimals !== undefined && (amount >= 2n ** 127n || amount >= 10n ** BigInt(decimals + 15));
 }

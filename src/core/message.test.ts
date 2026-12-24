@@ -12,7 +12,7 @@ test("characters that hide, turn or draw nothing are written out", () => {
 });
 
 test("line breaks, tabs, other scripts and emoji stay as they are", () => {
-  for (const text of ["one\ntwo\tthree", "Bärbel, Łódź, 東京, привет, नमस्ते, עברית, العربية", "👍🏽 ❤️ 👩‍💻 👨‍👩‍👧 🏳️‍🌈"]) expect(showInvisible(text)).toBe(text);
+  for (const text of ["one\ntwo\tthree", "Bärbel, Łódź, 東京, привет, नमस्ते, עברית, العربية", "👍🏽 ❤️ 👩‍💻 👨‍👩‍👧 🏳️‍🌈 🕵️ 1️⃣"]) expect(showInvisible(text)).toBe(text);
 });
 
 test("a test without a home of its own does not run, wherever it is started from", () => {

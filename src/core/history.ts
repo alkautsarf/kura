@@ -339,10 +339,8 @@ async function enrichItems(chainId: number, items: ActivityItem[], txs: RawTx[])
   await Promise.all(items.map(async (it) => {
     if (it.kind === "erc20" && it.token) {
       const meta = await getTokenMeta(chainId, it.token as Address).catch(() => null);
-      if (meta) {
-        it.symbol = meta.symbol;
-        it.decimals = meta.decimals;
-      }
+      if (meta?.symbol) it.symbol = meta.symbol;
+      if (meta?.decimals !== undefined) it.decimals = meta.decimals;
       // Spam filtering for incoming ERC20s. Four heuristics layered:
       //   1) Alchemy-known spam contract → isDust (airdrop spam)
       //   2) Token contract self-mints to user (from === token) → isDust
@@ -468,7 +466,7 @@ async function groupAndEnrich(chainId: number, items: ActivityItem[], me: string
     const metaByToken = new Map<string, { symbol: string; decimals: number } | null>();
     await Promise.all([...perToken.keys()].map(async (k) => {
       const m = await getTokenMeta(chainId, k as Address).catch(() => null);
-      metaByToken.set(k, m ? { symbol: m.symbol, decimals: m.decimals } : null);
+      metaByToken.set(k, m?.symbol && m.decimals !== undefined ? { symbol: m.symbol, decimals: m.decimals } : null);
     }));
     const isReal = (k: string) => metaByToken.get(k) !== null;
     // Find the largest-magnitude OUT and IN side, preferring known tokens.
@@ -525,10 +523,10 @@ async function groupAndEnrich(chainId: number, items: ActivityItem[], me: string
     const nativeInStr = nativeIn > 0n ? `${fmtCompact(nativeIn.toString(), 18)} ${nativeSym}` : null;
     const fmtSide = (key: string, raw: bigint): string => {
       const meta = metaByToken.get(key);
-      const symbol = meta?.symbol ?? "?";
-      const decimals = meta?.decimals ?? 18;
+      // Without its decimals the amount is not known.
+      if (!meta) return "an unknown token";
       const abs = raw < 0n ? -raw : raw;
-      return `${fmtCompact(abs.toString(), decimals)} ${symbol}`;
+      return `${fmtCompact(abs.toString(), meta.decimals)} ${meta.symbol}`;
     };
     const nativeStr = nativeOut > 0n ? `${fmtCompact(nativeOut.toString(), 18)} ${nativeSym}` : null;
     if (outKey && inKey) {

@@ -1,3 +1,4 @@
+import { decodeAbiParameters, type Hex } from "viem";
 import type { BalanceDiff, SimulationResult, Address } from "./types.ts";
 import { readTenderlyKey } from "./keychain.ts";
 import { withTimeout } from "./promise.ts";
@@ -64,11 +65,9 @@ export async function simulate(input: SimInput, cfg: SimConfig = {}): Promise<Si
     gas_price: "0",
     save: false,
     save_if_fails: false,
-    // "full" mode populates asset_changes (predicted balance diffs in/out per
-    // token) which is what makes opaque router calls (Uniswap Universal Router
-    // execute(), 1inch swap, etc.) actually readable in the popup. "quick"
-    // mode skips asset_changes entirely, leaving "no balance diffs predicted"
-    // for the very calls that need them most.
+    // Only "full" mode returns the logs and the balance diff that the predicted
+    // balances are read from. They make opaque router calls (Uniswap Universal
+    // Router execute(), 1inch swap, etc.) readable in the popup.
     simulation_type: "full",
   };
   // Full simulation_type is slow — Uniswap V4 Universal Router swaps can take
@@ -110,23 +109,7 @@ export async function simulate(input: SimInput, cfg: SimConfig = {}): Promise<Si
   const json = (await resp.json()) as TenderlyResponse;
   const tx = json.transaction;
   const ok = tx?.status === true && (json.simulation?.status ?? true);
-  let diffs: BalanceDiff[] = (json.asset_changes ?? []).map((ac) => ({
-    token: ac.token_info?.contract_address ?? "native",
-    ...unitOf(ac.token_info?.contract_address
-      ? typeof ac.token_info.decimals === "number"
-        ? { symbol: shortName(String(ac.token_info.symbol ?? "?")), decimals: ac.token_info.decimals }
-        : null
-      : { symbol: shortName(String(ac.token_info?.symbol ?? "?")), decimals: 18 }),
-    delta: ac.raw_amount ?? ac.amount ?? "0",
-    usd: ac.dollar_value ? Number(ac.dollar_value) : undefined,
-  }));
-  // Tenderly's asset_changes is empty for many opaque router calls (Uniswap
-  // V4 Universal Router, custom Permit2 flows, etc.) even in "full" mode.
-  // Fall back to parsing ERC20 Transfer events from the simulation logs and
-  // aggregating per-token deltas where the user is sender or recipient.
-  if (ok && diffs.length === 0) {
-    diffs = await diffsFromLogs(input.chainId, input.from as Address, json);
-  }
+  const diffs = ok ? await diffsFromLogs(input.chainId, input.from as Address, json) : [];
   return {
     ok,
     reason: tx?.error_message && shortName(String(tx.error_message), 200),
@@ -156,51 +139,64 @@ interface TenderlyResponse {
     transaction_info?: { logs?: TenderlyLog[]; balance_diff?: TenderlyBalanceDiff[] };
   };
   simulation?: { status?: boolean };
-  asset_changes?: Array<{
-    token_info?: { contract_address?: string; symbol?: string; decimals?: number };
-    raw_amount?: string;
-    amount?: string;
-    type?: string;
-    dollar_value?: string;
-  }>;
 }
 
 const TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
 
-// How a token's amounts are written. Without its decimals: the bare number.
-function unitOf(meta: { symbol: string; decimals: number } | null): { symbol: string; decimals: number } {
-  return meta ? { symbol: meta.symbol, decimals: meta.decimals } : { symbol: "base units of an unknown token", decimals: 0 };
+const TRANSFER_SINGLE_TOPIC = "0xc3d58168c5ae7397731d063d5bbf3d657854427343f4c083240f7aacaa2d0f62";
+const TRANSFER_BATCH_TOPIC = "0x4a39dc06d4c0dbc64b70af90fd698a233a518aa5d07e595d983b8c0526c8f7fb";
+
+// What a log says that moved: how much of a token, or of one id of an NFT.
+function movedIn(topics: string[], data: Hex): { from: string; to: string; what: { id?: bigint; amount: bigint }[] } | null {
+  const [topic, a, b, c] = topics.map((t) => t.toLowerCase());
+  const address = (t: string | undefined) => `0x${(t ?? "").slice(-40)}`;
+  if (topic === TRANSFER_TOPIC && topics.length === 3) return { from: address(a), to: address(b), what: [{ amount: data.length > 2 ? BigInt(data.slice(0, 66)) : 0n }] };
+  if (topic === TRANSFER_TOPIC && topics.length === 4) return { from: address(a), to: address(b), what: [{ id: BigInt(c!), amount: 1n }] };
+  if (topic === TRANSFER_SINGLE_TOPIC && topics.length === 4) {
+    const [id, amount] = decodeAbiParameters([{ type: "uint256" }, { type: "uint256" }], data);
+    return { from: address(b), to: address(c), what: [{ id, amount }] };
+  }
+  if (topic === TRANSFER_BATCH_TOPIC && topics.length === 4) {
+    const [ids, amounts] = decodeAbiParameters([{ type: "uint256[]" }, { type: "uint256[]" }], data);
+    return { from: address(b), to: address(c), what: ids.map((id, i) => ({ id, amount: amounts[i] ?? 0n })) };
+  }
+  return null;
+}
+
+function shortId(id: bigint): string {
+  const text = id.toString();
+  return text.length > 12 ? `${text.slice(0, 6)}...${text.slice(-4)}` : text;
 }
 
 async function diffsFromLogs(chainId: number, user: Address, json: TenderlyResponse): Promise<BalanceDiff[]> {
   const logs = json.transaction?.transaction_info?.logs ?? [];
   const me = user.toLowerCase();
-  // Aggregate per-token signed delta (positive = received, negative = sent).
-  const perToken = new Map<string, bigint>();
-  for (const log of logs) {
-    const raw = log.raw;
-    if (!raw?.topics || raw.topics.length < 3) continue;
-    if (raw.topics[0]?.toLowerCase() !== TRANSFER_TOPIC) continue;
-    const token = raw.address?.toLowerCase();
-    if (!token) continue;
-    const fromAddr = "0x" + raw.topics[1]!.slice(-40).toLowerCase();
-    const toAddr = "0x" + raw.topics[2]!.slice(-40).toLowerCase();
-    const amount = raw.data && raw.data !== "0x" ? BigInt(raw.data) : 0n;
-    let delta = 0n;
-    if (fromAddr === me) delta -= amount;
-    if (toAddr === me) delta += amount;
-    if (delta === 0n) continue;
-    perToken.set(token, (perToken.get(token) ?? 0n) + delta);
+  // Signed delta per token and id (positive = received, negative = sent).
+  const moved = new Map<string, { token: string; id?: bigint; delta: bigint }>();
+  for (const { raw } of logs) {
+    const token = raw?.address?.toLowerCase();
+    if (!raw?.topics || !token) continue;
+    let log: ReturnType<typeof movedIn> = null;
+    try {
+      log = movedIn(raw.topics, (raw.data ?? "0x") as Hex);
+    } catch {
+      // not what its topic says
+    }
+    if (!log || log.from === log.to) continue;
+    for (const { id, amount } of log.what) {
+      const delta = (log.to === me ? amount : 0n) - (log.from === me ? amount : 0n);
+      if (delta === 0n) continue;
+      const key = `${token}:${id ?? ""}`;
+      moved.set(key, { token, id, delta: (moved.get(key)?.delta ?? 0n) + delta });
+    }
   }
-  // Resolve token meta in parallel
   const tokenDiffs: BalanceDiff[] = await Promise.all(
-    Array.from(perToken.entries()).map(async ([token, delta]) => {
+    [...moved.values()].filter((m) => m.delta !== 0n).map(async ({ token, id, delta }) => {
       const meta = await getTokenMeta(chainId, token as Address).catch(() => null);
-      return {
-        token,
-        ...unitOf(meta),
-        delta: delta.toString(),
-      };
+      if (id !== undefined) return { token, symbol: `${meta?.symbol ?? "unknown NFT"} #${shortId(id)}`, decimals: 0, delta: delta.toString() };
+      return meta?.decimals !== undefined
+        ? { token, symbol: meta.symbol ?? "of an unknown token", decimals: meta.decimals, delta: delta.toString() }
+        : { token, symbol: `base units of ${meta?.symbol ?? "an unknown token"}`, decimals: 0, delta: delta.toString() };
     }),
   );
   // Native ETH balance change. ETH receipts via low-level transfer don't emit
@@ -217,7 +213,7 @@ async function diffsFromLogs(chainId: number, user: Address, json: TenderlyRespo
       const delta = dirty - orig;
       if (delta === 0n) continue;
       const meta = await getTokenMeta(chainId, "native").catch(() => null);
-      tokenDiffs.push({
+      tokenDiffs.unshift({
         token: "native",
         symbol: meta?.symbol ?? "ETH",
         decimals: 18,

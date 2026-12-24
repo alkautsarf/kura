@@ -6,6 +6,7 @@ import { readWalletKey } from "./keychain.ts";
 import { logAudit } from "./audit-log.ts";
 import { describeTypedData, typedDataChainId } from "./decode-tx.ts";
 import { messageBytes, shortName } from "./message.ts";
+import { quoted } from "./token-meta.ts";
 
 function fmtValueFor(reason: string, valueWei: string | undefined, symbol: string): string {
   if (!valueWei || valueWei === "0") return reason;
@@ -42,6 +43,7 @@ export interface SignSendInput {
   maxPriorityFeePerGas?: string;
   nonce?: number;
   description?: string;
+  recipient?: Address;
 }
 
 export async function signAndSend(input: SignSendInput, guard: SignGuard): Promise<{ txHash: Hex }> {
@@ -86,6 +88,7 @@ export async function signAndSend(input: SignSendInput, guard: SignGuard): Promi
     walletName: input.walletName,
     txHash,
     to: input.to,
+    recipient: input.recipient,
   });
   return { txHash };
 }
@@ -108,7 +111,7 @@ export async function signTypedDataV4(walletName: string, json: string, requestC
   const chainId = typedDataChainId(parsed);
   const chain = chainId ? getKnownChain(chainId) : undefined;
   const semantic = await describeTypedData(parsed, requestChainId).catch(() => null);
-  const verb = semantic?.description ?? `Sign ${shortName(String(parsed?.domain?.name ?? "typed data"))}`;
+  const verb = semantic?.description ?? `Sign ${quoted(shortName(String(parsed?.domain?.name ?? "typed data")))}`;
   // Capitalize first letter so it reads naturally after "is trying to".
   const action = verb.length > 0 ? verb[0]!.toUpperCase() + verb.slice(1) : verb;
   const ctx = chain ? `(${chain.name}, ${walletName})` : `(${walletName})`;

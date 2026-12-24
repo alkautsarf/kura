@@ -29,6 +29,12 @@ jobs:
 
       - run: bun install --frozen-lockfile
 
+      # With the Bun that builds the binary: its regular expressions and the ones
+      # of a newer Bun differ.
+      - name: Test
+        if: contains(matrix.target, 'darwin')
+        run: bun run typecheck && bun test src
+
       - name: Compile binary
         run: bun build.ts bun-${{ matrix.target }} kura-${{ matrix.target }}
 

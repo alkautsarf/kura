@@ -7,8 +7,6 @@ import { lookupDapp } from "../dapps.ts";
 import { getClient } from "../rpc.ts";
 import { withTimeout } from "../promise.ts";
 
-const MAX_UINT = 2n ** 256n - 1n;
-
 interface AssessInput {
   kind: RiskContext["kind"];
   chainId: number;
@@ -19,6 +17,11 @@ interface AssessInput {
   origin?: string;
   amountUsd?: number;
   simulation?: SimulationResult;
+  allows?: RiskContext["allows"];
+  spender?: Address;
+  // Where the spender is a contract or not. Undefined: the chain of the request.
+  spenderChainId?: number;
+  recipient?: Address;
   config?: { safeThresholdUsd?: number; knownRecipients?: Set<string> };
 }
 
@@ -34,6 +37,8 @@ export async function assess(input: AssessInput): Promise<RiskResult> {
     origin: input.origin,
     amountUsd: input.amountUsd,
     simulation: input.simulation,
+    allows: input.allows,
+    recipient: input.recipient,
     external,
     config: {
       safeThresholdUsd: input.config?.safeThresholdUsd ?? 100,
@@ -57,9 +62,10 @@ async function enrich(input: AssessInput): Promise<RiskContext["external"]> {
     }
   }
 
-  if (input.kind === "send" && input.to) {
+  const recipient = input.recipient ?? (input.kind === "send" ? input.to : null);
+  if (recipient) {
     try {
-      const sec = await addressSecurity(input.to, input.chainId);
+      const sec = await addressSecurity(recipient, input.chainId);
       if (sec) {
         const flags = collectAddressFlags(sec);
         if (flags.length) out.addressFlags = flags;
@@ -69,7 +75,9 @@ async function enrich(input: AssessInput): Promise<RiskContext["external"]> {
     }
   }
 
-  if ((input.kind === "swap" || input.kind === "approve") && input.to) {
+  // What a call is sent to is a token when somebody else is the recipient.
+  const token = input.kind === "swap" || input.kind === "approve" || (input.recipient && input.recipient !== input.to);
+  if (token && input.to) {
     try {
       const tok = await tokenSecurity(input.chainId, input.to);
       if (tok) {
@@ -81,18 +89,19 @@ async function enrich(input: AssessInput): Promise<RiskContext["external"]> {
     }
   }
 
-  if (input.kind === "approve" && input.data) {
-    out.isUnlimitedApproval = isMaxApproval(input.data);
-  }
-
-  if (input.kind === "approve" && input.to) {
-    try {
-      const client = await getClient(input.chainId);
-      const code = await withTimeout(client.getCode({ address: input.to }), 1500, "getCode timeout");
-      out.contractIsEoa = !code || code === "0x";
-    } catch {
-      // best effort
-    }
+  if (input.spender) {
+    const chainId = input.spenderChainId ?? input.chainId;
+    const [sec, code] = await Promise.all([
+      addressSecurity(input.spender, chainId).catch(() => null),
+      getClient(chainId)
+        .then((client) => withTimeout(client.getCode({ address: input.spender! }), 1500, "getCode timeout"))
+        .catch(() => null),
+    ]);
+    const flags = collectAddressFlags(sec);
+    if (flags.length) out.spenderFlags = flags;
+    // An address that only borrows a contract's code (EIP-7702) is still
+    // somebody's own. Null: nobody answered.
+    if (code !== null) out.spenderIsEoa = !code || code === "0x" || code.startsWith("0xef0100");
   }
 
   return out;
@@ -124,15 +133,4 @@ function collectTokenFlags(tok: Awaited<ReturnType<typeof tokenSecurity>>): stri
   if ((tok.buyTax ?? 0) > 0.1) out.push(`buy-tax-${(tok.buyTax! * 100).toFixed(1)}%`);
   if ((tok.sellTax ?? 0) > 0.1) out.push(`sell-tax-${(tok.sellTax! * 100).toFixed(1)}%`);
   return out;
-}
-
-function isMaxApproval(data: `0x${string}`): boolean {
-  if (!data || data.length < 138) return false;
-  const amountHex = data.slice(74, 138);
-  try {
-    const amount = BigInt("0x" + amountHex);
-    return amount === MAX_UINT;
-  } catch {
-    return false;
-  }
 }
