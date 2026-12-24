@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-24
+
+### Fixed
+- `kura reset --hard` restarts the daemon under the service name Homebrew 6.0.22 and later uses (`sh.brew.kura`). It still handles the old name, and now also the launchd service `kura init` installs.
+- `kura reset --hard` says so when no daemon is running, instead of printing OK.
+- The hint after `kura chain add` names a command that works for every install.
+
 ## [0.2.0] - 2026-12-06
 
 ### Added
@@ -85,6 +92,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `encodeErc20Transfer(to, amount)` extracted to `core/decode-tx.ts`; CLI and TUI now share one ERC20 transfer encoder.
 - `DEFAULT_HOT_CAPABILITIES` constant + `mergeChains(hot)` helper added to `core/chains.ts` so CLI and TUI add flows can't drift on capability defaults.
 
+[0.2.1]: https://github.com/alkautsarf/kura/releases/tag/v0.2.1
 [0.2.0]: https://github.com/alkautsarf/kura/releases/tag/v0.2.0
 [0.1.24]: https://github.com/alkautsarf/kura/releases/tag/v0.1.24
 [0.1.23]: https://github.com/alkautsarf/kura/releases/tag/v0.1.23

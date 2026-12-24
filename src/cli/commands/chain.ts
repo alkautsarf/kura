@@ -134,7 +134,7 @@ async function addCmd(args: ChainArgs): Promise<void> {
   merged.push(chain);
   await writeHotChains(merged);
   console.log(`${COLOR.green}OK${COLOR.reset} added ${name} (${id})`);
-  console.log(`${COLOR.dim}note: restart the daemon to pick up the new chain (launchctl kickstart -k gui/$(id -u)/homebrew.mxcl.kura)${COLOR.reset}`);
+  console.log(`${COLOR.dim}note: restart the daemon to pick up the new chain (kura reset --hard)${COLOR.reset}`);
 }
 
 async function removeCmd(args: ChainArgs): Promise<void> {

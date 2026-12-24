@@ -1,6 +1,7 @@
 import { spawn } from "bun";
 import { COLOR } from "../format.ts";
 import { post, checkDaemon, printDaemonDown } from "../client.ts";
+import { kickstartDaemon } from "../launchd.ts";
 
 interface RunArgs {
   hard?: boolean;
@@ -38,26 +39,23 @@ async function hardReset(): Promise<void> {
   // restart doesn't race with them. Failure here is non-fatal.
   await pkillKuraPopup();
   const uid = process.getuid?.() ?? 0;
-  // Try the brew-installed daemon label first. If launchctl can't find it
-  // (dev install / different label / not under brew services), fall back to
-  // pkill on the daemon process itself so the user still gets a restart.
-  const label = `homebrew.mxcl.kura`;
-  const target = `gui/${uid}/${label}`;
-  const kick = spawn({
-    cmd: ["launchctl", "kickstart", "-k", target],
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const code = await kick.exited;
-  if (code === 0) {
-    console.log(`${COLOR.green}OK${COLOR.reset} kickstarted ${COLOR.bold}${label}${COLOR.reset}`);
+  // Try the known launchd labels first. If launchctl can't find any of them
+  // (daemon started by hand), fall back to pkill on the daemon
+  // process itself so the user still gets a restart.
+  const result = await kickstartDaemon(uid);
+  if (result.ok) {
+    console.log(`${COLOR.green}OK${COLOR.reset} kickstarted ${COLOR.bold}${result.label}${COLOR.reset}`);
     return;
   }
-  const stderr = (await new Response(kick.stderr).text()).trim();
-  console.log(`${COLOR.yellow}launchctl kickstart failed${COLOR.reset}: ${stderr}`);
+  for (const { label, stderr } of result.errors) {
+    console.log(`${COLOR.yellow}launchctl kickstart ${label} failed${COLOR.reset}: ${stderr}`);
+  }
   console.log(`${COLOR.dim}falling back to pkill kura daemon...${COLOR.reset}`);
   const proc = spawn({ cmd: ["pkill", "-f", "kura daemon"], stdout: "pipe", stderr: "pipe" });
-  await proc.exited;
+  if ((await proc.exited) !== 0) {
+    console.error(`${COLOR.red}no running kura daemon found${COLOR.reset}: start it with ${COLOR.bold}kura daemon${COLOR.reset}`);
+    process.exit(1);
+  }
   console.log(`${COLOR.green}OK${COLOR.reset} signalled daemon, restart it manually if not under launchd`);
 }
 
