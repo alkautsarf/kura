@@ -11,11 +11,13 @@ import {
 } from "../core/config.ts";
 import { loadAllChains, getKnownChain, reloadHotChains } from "../core/chains.ts";
 import { claim, decide, enqueue, enrich, get, list as listPending, reset as resetPending, withdraw, type Decision } from "./requests.ts";
+import { clearProviderKeys } from "../core/providers.ts";
 import { recentEvents, sseStream, subscribe } from "./events.ts";
 import { readAudit, logAudit } from "../core/audit-log.ts";
 import { fmtAddr } from "../cli/format.ts";
 import { buildPortfolio, buildPortfolioAll } from "../core/portfolio.ts";
-import { fetchActivity, archiveHead } from "../core/history.ts";
+import { fetchActivity, type History } from "../core/history.ts";
+import { forgetRefusals, MOST_ROWS } from "../core/history-sources.ts";
 import { decodeCalldata } from "../core/decode.ts";
 import { describeTx, describeTypedData, sentAlong, typedDataChainId, typedDataProblem, type SemanticTx } from "../core/decode-tx.ts";
 import { simulate } from "../core/sim.ts";
@@ -663,23 +665,24 @@ export const handleBalance: JsonHandler = async (_req, url) => {
 };
 
 // In-memory response cache for the read-heavy /portfolio + /activity routes.
-// Both endpoints aggregate multi-step Alchemy + HyperSync work that costs
+// Both endpoints aggregate multi-step work at the data providers that costs
 // ~1-3s on a cold call. The TUI refetches every 30s plus on every chain/wallet
 // switch, so without a cache the user pays the full latency on every tick.
 // Invalidation: any approved tx clears both caches (SSE wakeup below). Manual
 // [g] refresh in the TUI sends ?fresh=1 to bypass.
 const TTL_MS = 15_000;
-const STALE_MS = 60_000;
+const QUIET_TTL_MS = 60_000;
+let lastApproval = 0;
 interface PortfolioCacheEntry { data: unknown; ts: number; }
-interface ActivityCacheEntry { items: unknown; ts: number; archiveHeight: number; }
 const portfolioCache = new Map<string, PortfolioCacheEntry>();
-const activityCache = new Map<string, ActivityCacheEntry>();
+const activityCache = new Map<string, PortfolioCacheEntry>();
 const portfolioAllCache = new Map<string, PortfolioCacheEntry>();
 
 subscribe((event) => {
   // Any tx the user just signed will change balances + activity. Clear both
   // caches so the next read returns fresh data within ~1s of the signature.
   if (event.type === "request:resolved" && event.payload.decision === "approve") {
+    lastApproval = Date.now();
     portfolioCache.clear();
     activityCache.clear();
     portfolioAllCache.clear();
@@ -725,32 +728,22 @@ export const handleHistory: JsonHandler = async (_req, url) => {
   const wallet = url.searchParams.get("wallet") ?? cfg.defaultWallet;
   const address = await resolveAddress(url.searchParams.get("address") ?? wallet);
   if (!chainId || !address) return badRequest("chain and address/wallet required");
-  const limit = Number(url.searchParams.get("limit") ?? "25");
+  const limit = Math.min(MOST_ROWS, Math.max(1, Math.trunc(Number(url.searchParams.get("limit") ?? "25")) || 25));
   const fresh = url.searchParams.get("fresh") === "1";
-  const key = `${chainId}:${address.toLowerCase()}:${limit}`;
-  if (!fresh) {
-    const cached = activityCache.get(key);
-    const age = cached ? Date.now() - cached.ts : Infinity;
-    if (cached && age < TTL_MS) return json({ items: cached.items });
-    if (cached && age < STALE_MS) {
-      // Stale but recent. One cheap GET /height tells us if anything new even
-      // landed; if not, refresh ts and return the cached items rather than
-      // paying the full pagination cost.
-      const chain = getKnownChain(chainId);
-      if (chain?.hyperSyncUrl) {
-        const head = await archiveHead(chain.hyperSyncUrl);
-        if (head > 0 && head === cached.archiveHeight) {
-          cached.ts = Date.now();
-          return json({ items: cached.items });
-        }
-      }
-    }
+  if (fresh) {
+    // Also with a key that was replaced.
+    clearProviderKeys();
+    forgetRefusals();
   }
-  const items = await fetchActivity({ chainId, address, limit });
-  const chain = getKnownChain(chainId);
-  const head = chain?.hyperSyncUrl ? await archiveHead(chain.hyperSyncUrl) : 0;
-  activityCache.set(key, { items, ts: Date.now(), archiveHeight: head });
-  return json({ items });
+  const key = `${chainId}:${address.toLowerCase()}:${limit}`;
+  const cached = activityCache.get(key);
+  // Each look costs the provider two calls. Right after a yes something new is
+  // on its way, else once a minute is enough.
+  const soon = Date.now() - lastApproval < 2 * QUIET_TTL_MS || (cached?.data as History | undefined)?.note;
+  if (!fresh && cached && Date.now() - cached.ts < (soon ? TTL_MS : QUIET_TTL_MS)) return json(cached.data);
+  const data = { ...(await fetchActivity({ chainId, address, limit })), symbol: getKnownChain(chainId)?.symbol };
+  activityCache.set(key, { data, ts: Date.now() });
+  return json(data);
 };
 
 export const handleGas: JsonHandler = async (_req, url) => {

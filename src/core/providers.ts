@@ -202,7 +202,7 @@ export async function ankrAdvanced<T>(method: string, params: Record<string, unk
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
     signal: AbortSignal.timeout(timeoutMs),
   });
-  if (!resp.ok) throw new Error(`ankr ${method} ${resp.status}`);
+  if (!resp.ok) throw Object.assign(new Error(`ankr ${method} ${resp.status}`), { status: resp.status });
   const json = (await resp.json()) as { result?: T; error?: { message: string } };
   if (json.error) throw new Error(`ankr ${method}: ${json.error.message}`);
   return json.result as T;

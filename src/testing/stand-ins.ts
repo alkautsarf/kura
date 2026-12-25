@@ -117,9 +117,8 @@ function fakeSpawn(options: { cmd: string[] }): unknown {
       terminal.raised += 1;
       return program("");
     case "security":
-      return args.includes("dev.api.tenderly")
-        ? program("test-key\n")
-        : { ...(program("", Promise.resolve(44)) as object), stderr: new Response("could not be found").body };
+      for (const service of ["dev.api.tenderly", ...web.keys]) if (args.includes(service)) return program(service === "dev.rpc.ankr" ? "https://rpc.ankr.com/eth/test-ankr-key-000000000000\n" : "test-key\n");
+      return { ...(program("", Promise.resolve(44)) as object), stderr: new Response("could not be found").body };
   }
   throw new Error(`no stand-in for ${options.cmd.join(" ")}`);
 }
@@ -174,6 +173,7 @@ const string = (value: string) => encodeAbiParameters([{ type: "string" }], [val
 const uint = (value: bigint) => encodeAbiParameters([{ type: "uint256" }], [value]);
 
 async function rpc(chainId: number, method: string, params: any[]): Promise<unknown> {
+  if (web.rpc[method]) return web.rpc[method](params);
   switch (method) {
     case "eth_chainId": return `0x${chainId.toString(16)}`;
     case "eth_getTransactionCount": await chain.nonce.pass(); return "0x7";
@@ -197,6 +197,16 @@ async function rpc(chainId: number, method: string, params: any[]): Promise<unkn
   }
   return undefined;
 }
+
+// The data providers: which keys there are, and what a host answers. None by
+// default. `asked` has every host that was called.
+export const web = {
+  keys: [] as string[],
+  hosts: {} as Record<string, (body: any, url: URL) => unknown>,
+  // What the chain knows besides, by method.
+  rpc: {} as Record<string, (params: any[]) => unknown>,
+  asked: [] as string[],
+};
 
 const realFetch = globalThis.fetch;
 globalThis.fetch = (async (input: Request | string | URL, init?: RequestInit) => {
@@ -227,9 +237,14 @@ globalThis.fetch = (async (input: Request | string | URL, init?: RequestInit) =>
     const address = url.searchParams.get("contract_addresses")!;
     return Response.json({ result: { [address]: { is_honeypot: flagged.has(address) ? "1" : "0", is_open_source: "1" } } });
   }
+  if (web.hosts[url.hostname]) {
+    web.asked.push(url.hostname);
+    const answer = web.hosts[url.hostname]!(init?.body ? JSON.parse(String(init.body)) : undefined, url);
+    return answer instanceof Response ? answer : Response.json(answer);
+  }
   throw new Error(`no stand-in for ${url.hostname}`);
 }) as typeof fetch;
-writeFileSync(join(home, "rpc.toml"), `[overrides]\n"1" = "https://chain.test/1"\n"8453" = "https://chain.test/8453"\n`);
+writeFileSync(join(home, "rpc.toml"), `[overrides]\n"1" = "https://chain.test/1"\n"8453" = "https://chain.test/8453"\n"143" = "https://chain.test/143"\n`);
 
 // --- daemon ----------------------------------------------------------------
 

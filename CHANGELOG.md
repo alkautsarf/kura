@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.5] - 2026-12-26
+
+### Changed
+- The history comes from the providers that already serve balances: Ankr on Ethereum, Base, Arbitrum, BSC and Sepolia, else Alchemy. A HyperSync token is optional, comes last, and `kura init` no longer asks for one.
+- When no source answers, `kura history` and the TUI show what kura itself sent on that chain, with what the transactions did, and say what is missing instead of failing.
+- The daemon asks for the history at most once a minute while nothing was approved. `g` in the TUI and the new `kura history --fresh` ask at once.
+
+### Fixed
+- Coin that comes back from a call is part of what the call did, where the chain logs it.
+- `kura history` names the coin of the chain instead of always ETH.
+- On chains that log transfers of the coin itself, those are shown as coin and not as an unknown token.
+- The last transaction of a short list keeps its transfers.
+
 ## [0.2.4] - 2026-12-26
 
 ### Added
@@ -150,6 +163,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `encodeErc20Transfer(to, amount)` extracted to `core/decode-tx.ts`; CLI and TUI now share one ERC20 transfer encoder.
 - `DEFAULT_HOT_CAPABILITIES` constant + `mergeChains(hot)` helper added to `core/chains.ts` so CLI and TUI add flows can't drift on capability defaults.
 
+[0.2.5]: https://github.com/alkautsarf/kura/releases/tag/v0.2.5
 [0.2.4]: https://github.com/alkautsarf/kura/releases/tag/v0.2.4
 [0.2.3]: https://github.com/alkautsarf/kura/releases/tag/v0.2.3
 [0.2.2]: https://github.com/alkautsarf/kura/releases/tag/v0.2.2

@@ -19,7 +19,6 @@ import {
   readEnvioToken,
   readTenderlyKey,
   SVC_ALCHEMY,
-  SVC_ENVIO,
   SVC_TENDERLY,
 } from "../../core/keychain.ts";
 import {
@@ -248,16 +247,8 @@ async function ensureServiceKeys(): Promise<void> {
       console.log(`  ${COLOR.yellow}MISSING${COLOR.reset} Alchemy (read endpoints will fail)`);
     }
   }
-  if (e) console.log(`  ${COLOR.green}OK${COLOR.reset} HyperSync`);
-  else {
-    const v = (await askSecret(`HyperSync token from envio.dev/app/api-tokens (or empty):`)).trim();
-    if (v) {
-      await writePassword({ service: SVC_ENVIO, account: "hypersync-token", password: v, label: "envio hypersync token for kura" });
-      console.log(`  ${COLOR.green}OK${COLOR.reset} HyperSync stored`);
-    } else {
-      console.log(`  ${COLOR.yellow}MISSING${COLOR.reset} HyperSync (history will fail)`);
-    }
-  }
+  // Optional, so not asked for: only for those who pay for it.
+  if (e) console.log(`  ${COLOR.green}OK${COLOR.reset} HyperSync (optional)`);
   if (t) console.log(`  ${COLOR.green}OK${COLOR.reset} Tenderly`);
   else {
     const v = (await askSecret(`Tenderly access key (or empty):`)).trim();

@@ -32,7 +32,7 @@ export async function run(argv: string[]): Promise<void> {
         return await run(args);
       }
       case "history": {
-        const args = mri<any>(rest, { string: ["address", "wallet"], alias: { c: "chain", w: "wallet", a: "address", n: "limit" } });
+        const args = mri<any>(rest, { string: ["address", "wallet"], boolean: ["fresh"], alias: { c: "chain", w: "wallet", a: "address", n: "limit" } });
         const { run } = await import("./commands/history.ts");
         return await run(args);
       }

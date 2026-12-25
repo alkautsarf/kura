@@ -4,7 +4,7 @@ export type Hex = `0x${string}`;
 export type Tier = 1 | 2;
 
 export interface ChainCapabilities {
-  history: "hypersync" | "alchemy" | "rpc-only";
+  history: "ankr" | "hypersync" | "alchemy" | "rpc-only";
   simulation: "tenderly" | "rpc-only";
   risk: "goplus-full" | "goplus-partial" | "minimal";
   contractSource: "etherscan" | "none";

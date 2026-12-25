@@ -28,7 +28,7 @@ After install, run the wizard:
 kura init
 ```
 
-It walks 8 steps: per-install secret, daemon autostart (launchd / qutebrowser config / manual), wallet import or generate, keychain entry, qutebrowser shim install, service-key prompts (Alchemy / HyperSync / Tenderly), chain confirmation, sanity check.
+It walks 8 steps: per-install secret, daemon autostart (launchd / qutebrowser config / manual), wallet import or generate, keychain entry, qutebrowser shim install, service-key prompts (Alchemy / Tenderly), chain confirmation, sanity check.
 
 ## Usage
 
@@ -101,10 +101,12 @@ network_mode = "mainnet"      # "mainnet" or "testnet" — drives TUI tab cycle
 ```
 
 API keys live in macOS Keychain (set during `kura init`):
-- `dev.rpc.ankr / rpc-url`: primary RPC + token balances and prices (Ankr premium URL; the key is read from it)
-- `dev.api.alchemy / api-key`: fallback RPC and prices
-- `dev.api.envio / hypersync-token` — history
+- `dev.rpc.ankr / rpc-url`: primary RPC + token balances, prices and history (Ankr premium URL; the key is read from it)
+- `dev.api.alchemy / api-key`: fallback RPC, prices and history
+- `dev.api.envio / hypersync-token`: optional. A HyperSync token is asked for the history when neither of the two above has it. Free ones expire after 14 days.
 - `dev.api.tenderly / access-key` — simulation
+
+The history comes from the first of these that answers: Ankr (Ethereum, Base, Arbitrum, BSC, Sepolia), Alchemy, HyperSync. When none does, `kura history` and the TUI show what kura itself sent on that chain and say that the rest is missing. With only an Ankr key that is the case on Monad and on chains you add yourself. A source that refuses its key is left alone for an hour; `kura history --fresh` or `g` in the TUI asks it again.
 
 ### RPC routing (`~/.kura/rpc.toml`)
 

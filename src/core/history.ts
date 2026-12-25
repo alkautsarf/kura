@@ -1,206 +1,53 @@
 import type { ActivityItem, Address, Hex } from "./types.ts";
 import { getKnownChain } from "./chains.ts";
-import { readEnvioToken } from "./keychain.ts";
+import { findHistory, type FoundTx } from "./history-sources.ts";
 import { getTokenMeta, getContractLabel } from "./token-meta.ts";
 import { describeTx } from "./decode-tx.ts";
 import { fmtCompact } from "./format-amount.ts";
+import { fmtAddr } from "../cli/format.ts";
 import { getSpamContracts } from "./balance.ts";
 import { priceByAddressBatch } from "./prices.ts";
 import { getClient } from "./rpc.ts";
-import { readAudit } from "./audit-log.ts";
 
-const TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
+// Some chains write a transfer log for the coin itself, as from this address
+// (EIP-7708).
+const ETH_ITSELF = "0xfffffffffffffffffffffffffffffffffffffffe";
 
-interface RawLog {
-  address?: string;
-  topic0?: string;
-  topic1?: string;
-  topic2?: string;
-  topic3?: string;
-  data?: string;
-  block_number?: number;
-  transaction_hash?: string;
-  log_index?: number;
+export interface History {
+  items: ActivityItem[];
+  // What is missing, when no source could tell.
+  note?: string;
 }
 
-interface RawTx {
-  hash?: string;
-  block_number?: number;
-  from?: string;
-  to?: string;
-  value?: string;
-  input?: string;
-}
-
-interface RawBlock {
-  number?: number;
-  timestamp?: string;
-}
-
-interface QueryPage {
-  blocks?: RawBlock[];
-  logs?: RawLog[];
-  transactions?: RawTx[];
-}
-
-interface QueryResponse {
-  data?: QueryPage[];
-  next_block?: number;
-  archive_height?: number;
-}
-
-let cachedToken: string | null = null;
-async function getToken(): Promise<string> {
-  if (!cachedToken) cachedToken = await readEnvioToken();
-  return cachedToken;
-}
-
-export async function archiveHead(baseUrl: string): Promise<number> {
-  try {
-    // 2s cap so the daemon's stale-cache fast-path can't dangle if HyperSync
-    // hangs , the whole point is to be cheaper than re-paginating.
-    const resp = await fetch(`${baseUrl}/height`, { signal: AbortSignal.timeout(2000) });
-    if (!resp.ok) return 0;
-    const j = (await resp.json()) as { height?: number };
-    return j.height ?? 0;
-  } catch {
-    return 0;
-  }
-}
-
-function pad(addr: string): string {
-  const a = addr.toLowerCase().replace(/^0x/, "");
-  return "0x" + a.padStart(64, "0");
-}
-
-export interface HistoryQuery {
-  chainId: number;
-  address: Address;
-  limit?: number;
-  fromBlock?: number;
-  toBlock?: number;
-}
-
-export async function fetchActivity(q: HistoryQuery): Promise<ActivityItem[]> {
-  const chain = getKnownChain(q.chainId);
-  if (!chain?.hyperSyncUrl) {
-    // Hot/RPC-only chains have no archive index. Fall back to reading kura's
-    // own audit log of tx we signed, then enriching each via eth_getTransaction*.
-    // Only outbound txs show up (we don't see inbound transfers without an
-    // indexer); the alternative is "no recent activity" forever, which hides
-    // the user's own sends.
-    return fetchActivityFromAudit(q);
-  }
-  const token = await getToken();
+export async function fetchActivity(q: { chainId: number; address: Address; limit?: number }): Promise<History> {
   const limit = q.limit ?? 25;
-  const padded = pad(q.address);
-  // Default lookback: ~6 months on Base (2s blocks → 5M blocks ≈ 116 days),
-  // ~6 months on Ethereum (12s blocks → 5M blocks ≈ 1.9 years). HyperSync
-  // handles wide windows efficiently because it's index-based, not scan-based.
-  const fromBlock = q.fromBlock ?? Math.max(0, await archiveHead(chain.hyperSyncUrl) - 5_000_000);
-  const baseBody = {
-    transactions: [
-      { from: [q.address.toLowerCase()] },
-      { to: [q.address.toLowerCase()] },
-    ],
-    logs: [
-      { topics: [[TRANSFER_TOPIC], [padded]] },
-      { topics: [[TRANSFER_TOPIC], [], [padded]] },
-    ],
-    field_selection: {
-      block: ["number", "timestamp"],
-      transaction: ["hash", "block_number", "from", "to", "value", "input"],
-      log: ["address", "topic0", "topic1", "topic2", "topic3", "data", "block_number", "transaction_hash", "log_index"],
-    },
-    join_mode: "JoinAll",
-  };
-
-  const items: ActivityItem[] = [];
   const me = q.address.toLowerCase();
-  const txs: RawTx[] = [];
-  const logs: RawLog[] = [];
-  const blockTs = new Map<number, number>();
-
-  // HyperSync caps each response at ~5000 items. Universal Router swaps emit
-  // hundreds of internal Transfer logs joined via JoinAll, so we need to
-  // paginate by following next_block to capture all of the user's txs in the
-  // window. Bound by MAX_PAGES so a super-active wallet can't blow latency.
-  const MAX_PAGES = 12;
-  let cursor = fromBlock;
-  for (let page = 0; page < MAX_PAGES; page++) {
-    const body = { ...baseBody, from_block: cursor, to_block: q.toBlock };
-    const resp = await fetch(`${chain.hyperSyncUrl}/query`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify(body),
-    });
-    if (!resp.ok) {
-      if (page === 0) throw new Error(`hypersync ${resp.status}: ${(await resp.text()).slice(0, 200)}`);
-      break; // partial result better than failing
-    }
-    const json = (await resp.json()) as QueryResponse;
-    for (const p of json.data ?? []) {
-      if (p.transactions) txs.push(...p.transactions);
-      if (p.logs) logs.push(...p.logs);
-      if (p.blocks) {
-        for (const b of p.blocks) {
-          if (b.number == null || !b.timestamp) continue;
-          try { blockTs.set(b.number, Number(BigInt(b.timestamp)) * 1000); } catch { /* skip malformed */ }
-        }
-      }
-    }
-    const nextBlock = json.next_block;
-    const archiveHeight = json.archive_height ?? 0;
-    // Stop when next_block hasn't advanced (no more data in window) or has
-    // caught up to the archive head (covered the chain).
-    if (typeof nextBlock !== "number" || nextBlock <= cursor || nextBlock > archiveHeight) break;
-    cursor = nextBlock;
-  }
-  // Track tx hashes that produced ERC20 logs so we can suppress the matching
-  // raw `kind:contract` placeholder (the contract call IS the ERC20 transfer).
-  const txWithErc20Logs = new Set<string>();
-  for (const log of logs) {
-    if (log.transaction_hash) txWithErc20Logs.add(log.transaction_hash.toLowerCase());
-  }
-  for (const tx of txs) {
-    const from = (tx.from ?? "").toLowerCase();
-    const to = (tx.to ?? "").toLowerCase();
-    const direction: ActivityItem["direction"] =
-      from === me && to === me ? "self" : from === me ? "out" : "in";
-    const isContract = tx.input && tx.input.length > 2;
-    // For incoming contract txs that produced an ERC20 transfer log to us,
-    // the log row already represents the meaningful event. Skip the raw row.
-    if (isContract && direction === "in" && tx.hash && txWithErc20Logs.has(tx.hash.toLowerCase())) {
-      continue;
-    }
+  const { found, note } = await findHistory({ chainId: q.chainId, address: q.address, limit });
+  const items: ActivityItem[] = [];
+  const withTransfer = new Set(found.transfers.filter((t) => t.token.toLowerCase() !== ETH_ITSELF).map((t) => t.hash.toLowerCase()));
+  const byHash = new Map(found.txs.map((t) => [t.hash.toLowerCase(), t]));
+  for (const tx of found.txs) {
+    const from = tx.from.toLowerCase();
+    const direction: ActivityItem["direction"] = from !== me ? "in" : tx.to?.toLowerCase() === me ? "self" : "out";
+    const isContract = tx.input === undefined || tx.input.length > 2;
+    // An incoming contract call that brought tokens: the row of the transfer
+    // already says so.
+    if (isContract && direction === "in" && withTransfer.has(tx.hash.toLowerCase())) continue;
     items.push({
-      hash: (tx.hash ?? "0x") as `0x${string}`,
-      blockNumber: tx.block_number ?? 0,
-      timestamp: blockTs.get(tx.block_number ?? -1) ?? 0,
-      from: (tx.from ?? "0x") as Address,
-      to: tx.to ? (tx.to as Address) : null,
-      value: tx.value ?? "0",
+      hash: tx.hash as Hex,
+      blockNumber: tx.block,
+      timestamp: tx.at,
+      from: tx.from as Address,
+      to: tx.to as Address | null,
+      value: tx.value,
       direction,
       kind: isContract ? "contract" : "native",
     });
   }
-  for (const log of logs) {
-    if (!log.topic0 || !log.topic1 || !log.topic2) continue;
-    const fromAddr = ("0x" + log.topic1.slice(-40)) as Address;
-    const toAddr = ("0x" + log.topic2.slice(-40)) as Address;
-    // HyperSync's join_mode:JoinAll returns ALL logs in any matched tx,
-    // including ones where neither side is the user. Filter to user-related
-    // transfers only , the rest are byproducts of router internals (Permit2
-    // unlock, internal hop liquidity moves, etc) that the user shouldn't see.
-    const fromIsMe = fromAddr.toLowerCase() === me;
-    const toIsMe = toAddr.toLowerCase() === me;
-    if (!fromIsMe && !toIsMe) continue;
+  for (const t of found.transfers) {
     let value: string;
     try {
-      const big = BigInt(log.data && log.data !== "0x" ? log.data : "0");
+      const big = BigInt(t.value);
       // Reject obviously fake/scam Transfer events: V4 hooks and other
       // malicious contracts can emit Transfer to the user with absurd values
       // (10^300+) to spoof the in/out side of a swap. Anything > 10^36 raw
@@ -208,24 +55,31 @@ export async function fetchActivity(q: HistoryQuery): Promise<ActivityItem[]> {
       if (big > 10n ** 36n) continue;
       value = big.toString();
     } catch { continue; }
-    const direction: ActivityItem["direction"] = fromIsMe ? "out" : "in";
+    const native = t.token.toLowerCase() === ETH_ITSELF;
+    // What the transaction itself sends along is in its own row already.
+    const own = native ? byHash.get(t.hash.toLowerCase()) : undefined;
+    if (own && own.from.toLowerCase() === t.from.toLowerCase() && BigInt(own.value) === BigInt(value)) continue;
     items.push({
-      hash: (log.transaction_hash ?? "0x") as `0x${string}`,
-      blockNumber: log.block_number ?? 0,
-      timestamp: blockTs.get(log.block_number ?? -1) ?? 0,
-      from: fromAddr,
-      to: toAddr,
+      hash: t.hash as Hex,
+      blockNumber: t.block,
+      timestamp: t.at,
+      from: t.from as Address,
+      to: t.to as Address,
       value,
-      token: log.address,
-      direction,
-      kind: "erc20",
+      ...(native ? {} : { token: t.token }),
+      direction: t.from.toLowerCase() === me ? "out" : "in",
+      kind: native ? "native" : "erc20",
     });
   }
-  items.sort((a, b) => b.blockNumber - a.blockNumber);
+  // What is not in a block yet is the newest.
+  const height = (it: ActivityItem) => it.blockNumber || Number.MAX_SAFE_INTEGER;
+  items.sort((a, b) => height(b) - height(a));
   // Enrich the top N items with semantic descriptions + token meta so the TUI
   // can show "approve USDC -> Permit2" instead of "0 ETH" / "tok". Capped to
-  // avoid blowing latency on long histories , anything beyond N renders raw.
-  const sliced = items.slice(0, limit);
+  // avoid blowing latency on long histories, but never in the middle of a
+  // transaction: its transfers say what it did.
+  const last = items[limit - 1]?.hash;
+  const sliced = items.filter((it, i) => i < limit || it.hash === last);
   // Pre-warm token metadata cache for every distinct ERC20 we'll touch in
   // either enrichItems or groupAndEnrich. With the in-flight dedupe in
   // getTokenMeta, this collapses N concurrent identical RPCs into one.
@@ -233,11 +87,8 @@ export async function fetchActivity(q: HistoryQuery): Promise<ActivityItem[]> {
   for (const it of sliced) {
     if (it.kind === "erc20" && it.token) tokenSet.add(it.token.toLowerCase());
   }
-  for (const log of logs) {
-    if (log.address) tokenSet.add(log.address.toLowerCase());
-  }
   await Promise.all([...tokenSet].map((t) => getTokenMeta(q.chainId, t as Address).catch(() => null)));
-  await enrichItems(q.chainId, sliced, txs);
+  await enrichItems(q.chainId, sliced, found.txs);
   // Final pass: fold ERC20 log rows into outgoing contract rows so the user
   // sees one consolidated "Swap X for Y on Router" line instead of contract +
   // N transfer logs. Runs AFTER enrichItems so contract rows already have
@@ -248,7 +99,7 @@ export async function fetchActivity(q: HistoryQuery): Promise<ActivityItem[]> {
   // tiny inbound (1 wei native or 0 USDC) so the spoofed address pollutes
   // history. Next time the user copy-pastes from history they pick the wrong
   // address. Mark these as dust so the home view hides them.
-  return markPoisonAttempts(grouped);
+  return { items: markPoisonAttempts(grouped).slice(0, limit), note };
 }
 
 function isSmallInbound(it: ActivityItem): boolean {
@@ -313,11 +164,8 @@ function markPoisonAttempts(items: ActivityItem[]): ActivityItem[] {
   return items;
 }
 
-async function enrichItems(chainId: number, items: ActivityItem[], txs: RawTx[]): Promise<void> {
-  const txByHash = new Map<string, RawTx>();
-  for (const tx of txs) {
-    if (tx.hash) txByHash.set(tx.hash.toLowerCase(), tx);
-  }
+async function enrichItems(chainId: number, items: ActivityItem[], txs: FoundTx[]): Promise<void> {
+  const txByHash = new Map(txs.map((tx) => [tx.hash.toLowerCase(), tx]));
   // Pre-collect incoming ERC20 tokens that are candidates for the no-price
   // spam check. Tokens on the Alchemy spam list and self-mints are already
   // obviously spam, no need to spend a price call on them.
@@ -377,16 +225,15 @@ async function enrichItems(chainId: number, items: ActivityItem[], txs: RawTx[])
     }
     if (it.kind === "contract") {
       const tx = txByHash.get(it.hash.toLowerCase());
-      const data = (tx?.input ?? "0x") as Hex;
-      const sem = await describeTx({ chainId, to: it.to, data, value: it.value }).catch(() => null);
+      const data = tx?.input as Hex | undefined;
+      const sem = data && await describeTx({ chainId, to: it.to, data, value: it.value }).catch(() => null);
       if (sem) {
         it.description = sem.description;
         it.semanticKind = sem.kind;
         if (sem.token?.symbol) it.symbol = sem.token.symbol;
         if (sem.token?.decimals) it.decimals = sem.token.decimals;
       } else if (it.to) {
-        const label = getContractLabel(chainId, it.to);
-        if (label) it.description = `Call ${label}`;
+        it.description = `Call ${getContractLabel(chainId, it.to) ?? fmtAddr(it.to, 4)}`;
         it.semanticKind = "contract";
       }
     }
@@ -395,7 +242,7 @@ async function enrichItems(chainId: number, items: ActivityItem[], txs: RawTx[])
 
 // Fold ERC20 log rows into the outgoing contract row in the same tx so the
 // user sees a single consolidated "Swap X TOKEN for Y TOKEN on Router" line.
-// HyperSync gives us the on-chain Transfer logs after the fact, which we treat
+// The sources give us the on-chain transfers after the fact, which we treat
 // as the ground-truth balance diff (Tenderly equivalent at signing time, but
 // retroactive). Skips:
 //   - incoming contract rows (already deduped earlier; ERC20 log is the row)
@@ -413,6 +260,11 @@ async function groupAndEnrich(chainId: number, items: ActivityItem[], me: string
     const arr = logsByTx.get(k) ?? [];
     arr.push(it);
     logsByTx.set(k, arr);
+  }
+  // Coin that came back within a call of ours, where the chain logs that.
+  const coinBack = new Map<string, ActivityItem[]>();
+  for (const it of items) {
+    if (it.kind === "native" && it.direction === "in") coinBack.set(it.hash.toLowerCase(), [...(coinBack.get(it.hash.toLowerCase()) ?? []), it]);
   }
   const dropped = new Set<ActivityItem>();
   // Parallelize per-row processing so the per-tx balance-diff RPC calls
@@ -504,8 +356,9 @@ async function groupAndEnrich(chainId: number, items: ActivityItem[], me: string
     // amount, query the user's native balance at blockN vs blockN-1. Only do
     // this when we have a clear "missing IN side on a router swap" pattern
     // to avoid extra RPC for non-swap calls.
-    let nativeIn = 0n;
-    if (outKey && !inKey && nativeOut === 0n && isRouterVenue) {
+    const back = coinBack.get(it.hash.toLowerCase()) ?? [];
+    let nativeIn = back.reduce((sum, b) => sum + BigInt(b.value), 0n);
+    if (nativeIn === 0n && outKey && !inKey && nativeOut === 0n && isRouterVenue) {
       try {
         const client = await getClient(chainId);
         const blockNum = BigInt(it.blockNumber);
@@ -547,6 +400,7 @@ async function groupAndEnrich(chainId: number, items: ActivityItem[], me: string
       // Common V4 case: swap USDC->ETH where the receipt is via internal call,
       // recovered via the balance-diff query above.
       it.description = `Swap ${fmtSide(outKey, outDelta)} for ${nativeInStr}${venueSuffix}`;
+      for (const b of back) dropped.add(b);
       for (const log of logs) if ((log.token ?? "").toLowerCase() === outKey) dropped.add(log);
     } else if (outKey) {
       const outStr = fmtSide(outKey, outDelta);
@@ -569,67 +423,4 @@ async function groupAndEnrich(chainId: number, items: ActivityItem[], me: string
     }
   }));
   return dropped.size === 0 ? items : items.filter((it) => !dropped.has(it));
-}
-
-interface AuditTxPayload {
-  chainId?: number;
-  walletName?: string;
-  txHash?: string;
-  to?: string;
-}
-
-// RPC fallback for chains without HyperSync. Reads kura's audit log for
-// tx_signed events on this chain, then enriches each via eth_getTransactionByHash
-// + eth_getBlockByNumber to fill in value, blockNumber, timestamp.
-// Inbound txs aren't visible (audit only records sends we made), but the user's
-// own activity beats "no recent activity" forever.
-async function fetchActivityFromAudit(q: HistoryQuery): Promise<ActivityItem[]> {
-  const limit = q.limit ?? 25;
-  const events = await readAudit({ type: "tx_signed" });
-  const myAddr = q.address.toLowerCase();
-  const matching = events
-    .filter((e) => (e.payload as AuditTxPayload).chainId === q.chainId)
-    .reverse()
-    .slice(0, limit * 2);
-  if (matching.length === 0) return [];
-
-  const client = await getClient(q.chainId);
-  const txs = await Promise.all(
-    matching.map(async (e) => {
-      const p = e.payload as AuditTxPayload;
-      if (!p.txHash) return null;
-      try {
-        const tx = await client.getTransaction({ hash: p.txHash as Hex });
-        if (!tx || tx.from.toLowerCase() !== myAddr) return null;
-        return { tx, ts: new Date(e.ts).getTime() };
-      } catch { return null; }
-    }),
-  );
-  // One getBlock per unique blockNumber (multiple txs in same block share it).
-  const blockNums = new Set<bigint>();
-  for (const t of txs) if (t?.tx.blockNumber) blockNums.add(t.tx.blockNumber);
-  const blockMap = new Map<bigint, number>();
-  await Promise.all([...blockNums].map(async (bn) => {
-    const block = await client.getBlock({ blockNumber: bn }).catch(() => null);
-    if (block?.timestamp) blockMap.set(bn, Number(block.timestamp) * 1000);
-  }));
-  const items: ActivityItem[] = [];
-  for (const t of txs) {
-    if (!t) continue;
-    const { tx, ts } = t;
-    const valueStr = tx.value.toString();
-    const isErc20 = tx.input && tx.input.length >= 10 && tx.input.toLowerCase().startsWith("0xa9059cbb");
-    items.push({
-      hash: tx.hash as Hex,
-      blockNumber: tx.blockNumber ? Number(tx.blockNumber) : 0,
-      timestamp: tx.blockNumber ? blockMap.get(tx.blockNumber) ?? ts : ts,
-      from: tx.from as Address,
-      to: (tx.to ?? null) as Address | null,
-      value: valueStr,
-      direction: "out",
-      kind: isErc20 ? "erc20" : (valueStr === "0" ? "contract" : "native"),
-    });
-  }
-  items.sort((a, b) => b.blockNumber - a.blockNumber);
-  return items.slice(0, limit);
 }

@@ -33,7 +33,7 @@ export const BUNDLED_CHAINS: KuraChainConfig[] = [
     ankrAdvanced: "eth",
     hyperSyncUrl: "https://eth.hypersync.xyz",
     capabilities: {
-      history: "hypersync",
+      history: "ankr",
       simulation: "tenderly",
       risk: "goplus-full",
       contractSource: "etherscan",
@@ -51,7 +51,7 @@ export const BUNDLED_CHAINS: KuraChainConfig[] = [
     ankrAdvanced: "base",
     hyperSyncUrl: "https://base.hypersync.xyz",
     capabilities: {
-      history: "hypersync",
+      history: "ankr",
       simulation: "tenderly",
       risk: "goplus-full",
       contractSource: "none",
@@ -69,7 +69,7 @@ export const BUNDLED_CHAINS: KuraChainConfig[] = [
     ankrAdvanced: "arbitrum",
     hyperSyncUrl: "https://arbitrum.hypersync.xyz",
     capabilities: {
-      history: "hypersync",
+      history: "ankr",
       simulation: "tenderly",
       risk: "goplus-full",
       contractSource: "etherscan",
@@ -87,7 +87,7 @@ export const BUNDLED_CHAINS: KuraChainConfig[] = [
     ankrAdvanced: "bsc",
     hyperSyncUrl: "https://bsc.hypersync.xyz",
     capabilities: {
-      history: "hypersync",
+      history: "ankr",
       simulation: "tenderly",
       risk: "goplus-full",
       contractSource: "none",
@@ -104,7 +104,7 @@ export const BUNDLED_CHAINS: KuraChainConfig[] = [
     ankrChain: "monad_mainnet",
     hyperSyncUrl: "https://monad.hypersync.xyz",
     capabilities: {
-      history: "hypersync",
+      history: "alchemy",
       simulation: "tenderly",
       risk: "goplus-partial",
       contractSource: "none",
@@ -126,7 +126,7 @@ export const KNOWN_TESTNETS: KuraChainConfig[] = [
     ankrAdvanced: "eth_sepolia",
     hyperSyncUrl: "https://sepolia.hypersync.xyz",
     capabilities: {
-      history: "hypersync",
+      history: "ankr",
       simulation: "tenderly",
       risk: "minimal",
       contractSource: "etherscan",
@@ -144,7 +144,7 @@ export const KNOWN_TESTNETS: KuraChainConfig[] = [
     ankrChain: "monad_testnet",
     hyperSyncUrl: "https://monad-testnet.hypersync.xyz",
     capabilities: {
-      history: "hypersync",
+      history: "alchemy",
       simulation: "tenderly",
       risk: "minimal",
       contractSource: "none",

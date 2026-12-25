@@ -11,6 +11,7 @@ import { fmtAddr } from "../cli/format.ts";
 import { copyToClipboard } from "../core/clipboard.ts";
 import { getConfig, getWallet, isBiometryMigrated, listWallets, setDefaultWallet, writeConfig } from "../core/config.ts";
 import { getOrCreateSecret } from "../core/secret.ts";
+import type { History } from "../core/history.ts";
 import type { Address, ActivityItem, KuraChainConfig, NetworkMode, Portfolio, WalletProfile } from "../core/types.ts";
 import type { AllChainsPortfolio } from "../core/portfolio.ts";
 import { getKnownChain, reloadHotChains, validateRpc, writeHotChains, listHotChains, getBundledChain, mergeChains, DEFAULT_HOT_CAPABILITIES } from "../core/chains.ts";
@@ -435,6 +436,8 @@ function App(props: AppProps) {
   // on the daemon side instead of waiting for it to complete and discarding it.
   let portfolioCtrl: AbortController | null = null;
   let historyCtrl: AbortController | null = null;
+  // [g]: the next history comes from its source, not from the daemon's memory.
+  let askAnew = false;
   let allPortfolioCtrl: AbortController | null = null;
   const [portfolio] = createResource(
     () => [committedChainId(), tick(), wallet().address] as const,
@@ -470,10 +473,12 @@ function App(props: AppProps) {
     async ([cid, _t, addr]) => {
       historyCtrl?.abort();
       historyCtrl = new AbortController();
+      const fresh = askAnew ? "&fresh=1" : "";
+      askAnew = false;
       try {
-        return await getSignal<{ items: ActivityItem[] }>(`/history?chain=${cid}&address=${addr}&limit=50`, historyCtrl.signal);
+        return await getSignal<History>(`/history?chain=${cid}&address=${addr}&limit=50${fresh}`, historyCtrl.signal);
       } catch {
-        return { items: [] as ActivityItem[] };
+        return { items: [], note: "The history could not be loaded." } as History;
       }
     },
   );
@@ -553,7 +558,7 @@ function App(props: AppProps) {
       else if (key.name === "c") setView("connections");
       else if (key.name === "w") setView("wallets");
       else if (key.name === "e") setView("watch");
-      else if (key.name === "g") setTick((t) => t + 1);
+      else if (key.name === "g") { askAnew = true; setTick((t) => t + 1); }
       else if (key.name === "u") setShowUnverified((v) => !v);
       else if (key.name === "n" && key.shift) setView("chains");
       else if (key.name === "a" && key.shift) setView("all-chains");
@@ -657,7 +662,7 @@ function App(props: AppProps) {
         <ReceiveModal wallet={wallet()} chain={chain()} />
       </Show>
       <Show when={view() === "history"}>
-        <HistoryView items={(history()?.items ?? []).slice(0, 50)} chain={chain()} cursor={cursor()} loading={history.loading} loaded={history() !== undefined} />
+        <HistoryView items={(history()?.items ?? []).slice(0, 50)} note={history()?.note} chain={chain()} cursor={cursor()} loading={history.loading} loaded={history() !== undefined} />
       </Show>
       <Show when={view() === "tx"}>
         <TxDetailView
@@ -795,7 +800,7 @@ function ActivityRow(props: {
       </For>
       <text fg={ROW_COLORS.dim}>{`  ${counterDisplay.padEnd(props.extras === "history" ? 28 : 22).slice(0, props.extras === "history" ? 28 : 22)}`}</text>
       <Show when={props.extras === "history"}>
-        <text fg={ROW_COLORS.dim}>{`  #${it.blockNumber.toString().padEnd(10)} ${fmtAddr(it.hash, 4)}`}</text>
+        <text fg={ROW_COLORS.dim}>{`  ${(it.blockNumber ? `#${it.blockNumber}` : "pending").padEnd(11)} ${fmtAddr(it.hash, 4)}`}</text>
       </Show>
     </box>
   );
@@ -804,7 +809,7 @@ function ActivityRow(props: {
 function HomeView(props: {
   portfolio: Portfolio | null | undefined;
   portfolioLoading: boolean;
-  history: { items: ActivityItem[] } | undefined;
+  history: History | undefined;
   historyLoading: boolean;
   chain: KuraChainConfig | undefined;
   showUnverified: boolean;
@@ -884,6 +889,9 @@ function HomeView(props: {
             <text fg="#666">  (refreshing)</text>
           </Show>
         </box>
+        <Show when={props.history?.note}>
+          <text fg="#ffc857">{`  ${props.history!.note}`}</text>
+        </Show>
         <box marginTop={1} flexDirection="column">
           <Show when={items().length > 0} fallback={
             <text fg={ROW_COLORS.dim}>{props.historyLoading || !props.history ? "  loading recent activity..." : "  no recent activity"}</text>
@@ -1348,7 +1356,7 @@ function TxDetailView(props: {
               <text fg={ROW_COLORS.value}>{props.chain?.name ?? `chain ${props.chainId}`}</text>
             </TxRow>
             <TxRow label="block">
-              <text fg={ROW_COLORS.value}>{item()!.blockNumber.toString()}</text>
+              <text fg={ROW_COLORS.value}>{item()!.blockNumber ? String(item()!.blockNumber) : "pending"}</text>
             </TxRow>
             <TxRow label="age">
               <text fg={ROW_COLORS.value}>{`${fmtAge(item()!.timestamp)}`}</text>
@@ -1430,7 +1438,7 @@ function TxDetailView(props: {
   );
 }
 
-function HistoryView(props: { items: ActivityItem[]; chain: KuraChainConfig | undefined; cursor: number; loading: boolean; loaded: boolean }) {
+function HistoryView(props: { items: ActivityItem[]; note: string | undefined; chain: KuraChainConfig | undefined; cursor: number; loading: boolean; loaded: boolean }) {
   const [resolved, setResolved] = createSignal<Record<string, string | null>>({});
   // History view shows everything including dust (with a [dust] tag) so the
   // user can audit; only HomeView hides them outright.
@@ -1463,6 +1471,9 @@ function HistoryView(props: { items: ActivityItem[]; chain: KuraChainConfig | un
           <text fg="#666">  (refreshing)</text>
         </Show>
       </box>
+      <Show when={props.note}>
+        <text fg="#ffc857">{`  ${props.note}`}</text>
+      </Show>
       <box marginTop={1} flexDirection="column">
         <Show when={visible().length > 0} fallback={
           <text fg={ROW_COLORS.dim}>{props.loading || !props.loaded ? "  loading activity..." : "  no activity"}</text>
