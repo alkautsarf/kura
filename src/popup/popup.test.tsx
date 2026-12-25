@@ -144,6 +144,22 @@ test("a popup that just opened takes no approval: the key may have been meant fo
   expect(p.seen.decided).toEqual(["approve"]);
 });
 
+for (const [name, draw] of Object.entries({
+  "has its new size": () => { open!.resize(134, 23); },
+  "was told that it changes": () => { process.emit("SIGWINCH", "SIGWINCH"); },
+})) {
+  test(`a popup that is only now drawn, and ${name}, counts as just opened`, async () => {
+    const p = await show(message(stringToHex("hello")), { width: 40, height: 10 }, 400);
+    await Bun.sleep(450);
+    draw();
+    await p.press("a");
+    expect(p.seen.decided).toEqual([]);
+    await Bun.sleep(450);
+    await p.press("a");
+    expect(p.seen.decided).toEqual(["approve"]);
+  });
+}
+
 describe("the risk", () => {
   const SPENDER = "0x00000000000000000000000000000000000000dd";
   const permit = (value: string) => typed({

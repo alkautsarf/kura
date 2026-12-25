@@ -1,13 +1,13 @@
 # kura
 
-Terminal-native EVM wallet for the qutebrowser-first workflow. Replaces MetaMask/Rabby with a small Bun daemon, a tmux-popup approval flow, and a userscript that injects `window.ethereum` into any web dapp.
+Terminal-native EVM wallet for the qutebrowser-first workflow. Replaces MetaMask/Rabby with a small Bun daemon, an approval popup in Rex or tmux, and a userscript that injects `window.ethereum` into any web dapp.
 
 ```
 qutebrowser ──┐                       ┌── TUI
               ├─ shim ──▶ kura daemon ─┤
    Aave/      │   :8421                │── CLI
    Uniswap/   │   (HTTPS, mkcert)      │
-   ...        │                       └── popup (tmux display-popup)
+   ...        │                       └── popup (Rex window, or tmux display-popup)
               │
               └─ csp-strip proxy :8422 (qb-spawned, intercepts CSP-restricted dapps)
 ```
@@ -63,7 +63,7 @@ In the all-chains view (`Shift+A`): `j`/`k` move · `enter` expand/collapse a ch
 
 ## Architecture
 
-**Daemon** (`kura daemon`): Bun.serve over HTTPS on `127.0.0.1:8421`, mkcert-issued cert, X-Kura-Key auth, 22 endpoints (`/balance`, `/portfolio`, `/portfolio/all`, `/history`, `/requests`, `/session` (per-origin grant rehydration), `/simulate`, `/decode`, `/risk`, `/rpc` (read-only allowlist proxy for `eth_blockNumber`, `eth_call`, `eth_estimateGas`, etc.), ...). A web page may use only `/requests` (to ask), `/session`, `/rpc` and its own disconnect, each for its own origin; everything else answers kura's own command line and windows. Spawns approval popups via `tmux display-popup -E -B`. Never holds keys in memory; reads from Keychain only when an approve fires.
+**Daemon** (`kura daemon`): Bun.serve over HTTPS on `127.0.0.1:8421`, mkcert-issued cert, X-Kura-Key auth, 22 endpoints (`/balance`, `/portfolio`, `/portfolio/all`, `/history`, `/requests`, `/session` (per-origin grant rehydration), `/simulate`, `/decode`, `/risk`, `/rpc` (read-only allowlist proxy for `eth_blockNumber`, `eth_call`, `eth_estimateGas`, etc.), ...). A web page may use only `/requests` (to ask), `/session`, `/rpc` and its own disconnect, each for its own origin; everything else answers kura's own command line and windows. Opens approval popups in [Rex](https://www.superlogical.com/rex/docs) when its app is open, else via `tmux display-popup -E -B` in an attached session; with neither, the request is rejected. Never holds keys in memory; reads from Keychain only when an approve fires.
 
 **CSP-strip proxy** (`kura proxy`, port 8422): tiny TLS-MITM that intercepts only the dapps that ship a restrictive `<meta http-equiv="Content-Security-Policy">` (Uniswap, OpenSea). Per-host certs signed by your mkcert root CA. Auto-spawned by qutebrowser's `config.py` on startup, dies cleanly with the browser. Daemon-independent — killing the wallet daemon does not break browsing.
 

@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.4] - 2026-12-26
+
+### Added
+- Approval popups open in the Rex terminal when its app is open: a floating window in front of the tab, with Rex brought to the front. tmux stays as the way back, when Rex is closed or opens no window.
+
+### Changed
+- Without Rex and without an attached tmux session, the answer says that there is no terminal to ask in.
+- The 0.8 seconds in which a new popup takes no approval start when it is drawn.
+
+### Fixed
+- The popup looks for a tmux session that is attached, also when its name has spaces, instead of trying one that nobody sees.
+
 ## [0.2.3] - 2026-12-24
 
 ### Added
@@ -138,6 +150,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `encodeErc20Transfer(to, amount)` extracted to `core/decode-tx.ts`; CLI and TUI now share one ERC20 transfer encoder.
 - `DEFAULT_HOT_CAPABILITIES` constant + `mergeChains(hot)` helper added to `core/chains.ts` so CLI and TUI add flows can't drift on capability defaults.
 
+[0.2.4]: https://github.com/alkautsarf/kura/releases/tag/v0.2.4
 [0.2.3]: https://github.com/alkautsarf/kura/releases/tag/v0.2.3
 [0.2.2]: https://github.com/alkautsarf/kura/releases/tag/v0.2.2
 [0.2.1]: https://github.com/alkautsarf/kura/releases/tag/v0.2.1

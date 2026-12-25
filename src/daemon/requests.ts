@@ -6,6 +6,7 @@ import type { SemanticTx } from "../core/decode-tx.ts";
 import { emit } from "./events.ts";
 import { logAudit } from "../core/audit-log.ts";
 import { resolveSelfBinary, isCompiledBinary } from "../core/self-binary.ts";
+import { findRexApp, rexOpened, rexWindow } from "./rex.ts";
 
 // When daemon is started under launchd / brew services, PATH is bare
 // (/usr/bin:/bin:/usr/sbin:/sbin) and Homebrew binaries like tmux aren't
@@ -34,10 +35,11 @@ export interface PendingEntry {
 
 const queue = new Map<string, PendingEntry>();
 
-// tmux display-popup is single-slot per attached client: a second invocation
-// while one popup is open returns exit 0 but silently drops the inner shell
-// command. Serialize spawns ourselves so anima-style rapid-fire flows (connect
-// then personal_sign in the same tick) don't lose their second popup.
+// One question at a time. tmux display-popup is also single-slot per attached
+// client: a second invocation while one popup is open returns exit 0 but
+// silently drops the inner shell command. Serialize spawns ourselves so
+// anima-style rapid-fire flows (connect then personal_sign in the same tick)
+// don't lose their second popup.
 let currentPopupId: string | null = null;
 
 function drainQueue(): void {
@@ -88,7 +90,7 @@ export function enqueue(
     emit("request:pending", { id: request.id, kind: request.kind, source: request.source });
     // drainQueue spawns immediately if no popup is currently rendering, else
     // leaves the entry queued. proc.exited drains the next one when the
-    // current popup's tmux process fully exits (not when /decision lands).
+    // current popup's window is gone (not when /decision lands).
     drainQueue();
   });
 }
@@ -183,7 +185,7 @@ function entrypoint(): string {
   return resolvePath(arg);
 }
 
-async function spawnPopup(id: string): Promise<void> {
+async function spawnPopup(id: string, tryRex = true): Promise<void> {
   const entry = entrypoint();
   const logFile = `/tmp/kura-popup-${id.slice(0, 8)}.log`;
   // Detect compiled-binary mode (`kura` shipped via brew) vs dev mode (`bun run`).
@@ -192,9 +194,8 @@ async function spawnPopup(id: string): Promise<void> {
   // so the entry script path is irrelevant — argv[1] is the subcommand name.
   const compiled = isCompiledBinary();
   const selfBin = compiled ? resolveSelfBinary() : process.execPath;
-  const popupCmd = compiled
-    ? `${selfBin} popup ${id} 2>${logFile}`
-    : `${selfBin} --preload @opentui/solid/preload ${entry} popup ${id} 2>${logFile}`;
+  const popupArgv = [selfBin, ...(compiled ? [] : ["--preload", "@opentui/solid/preload", entry]), "popup", id];
+  const popupCmd = `${popupArgv.join(" ")} 2>${logFile}`;
   // Optional override: spawn into a fixed tmux pane so a tester can drive keypresses.
   // Set KURA_POPUP_PANE=main:5 (or similar) on the daemon process.
   const targetPane = process.env.KURA_POPUP_PANE;
@@ -214,59 +215,55 @@ async function spawnPopup(id: string): Promise<void> {
     }).catch(() => onPopupExited(id, -1));
     return;
   }
-  // Resolve tmux target. When daemon was started inside tmux (manual launch),
-  // $TMUX is set and tmux uses it as implicit target. When started under
-  // launchd / brew services, $TMUX is empty — discover the attached session
-  // by querying the tmux server directly. Without explicit -t, display-popup
-  // would fail silently with no client attached.
-  const extraArgs: string[] = [];
-  if (!process.env.TMUX) {
-    const session = await findAttachedTmuxSession();
-    if (!session) {
-      // No UI surface to render into. Reject the entry so the dapp's HTTP
-      // request unblocks instead of hanging, then drain so a subsequent
-      // request with a reachable tmux still gets a shot.
-      console.warn(`[daemon] no tmux server reachable, rejecting popup: ${popupCmd}`);
-      onPopupExited(id, -1);
-      return;
-    }
-    extraArgs.push("-t", session);
+  // Rex when its app is open, else tmux. A daemon that was started inside tmux
+  // has $TMUX and tmux uses that as implicit target. Under launchd / brew
+  // services it is empty and display-popup needs an attached session.
+  const rexApp = tryRex ? await findRexApp() : null;
+  const session = rexApp || process.env.TMUX ? null : await findAttachedTmuxSession();
+  if (!rexApp && !process.env.TMUX && !session) {
+    // Nowhere to ask. Reject so the caller isn't left hanging.
+    onPopupExited(id, -1, "popup has no terminal to open in: open Rex or attach a tmux session, then try again");
+    return;
   }
-  // Taken back while we looked for a session: don't raise the terminal for it.
+  // Taken back while we looked for a terminal: don't raise it.
   if (!queue.has(id)) {
     onPopupExited(id, 0);
     return;
   }
-  // Steal focus FIRST so Ghostty is foregrounded by the time the popup
+  // Steal focus FIRST so the terminal is foregrounded by the time the popup
   // renders inside it. Calling activate after spawn races: tmux sometimes
   // shows the popup before macOS finishes the activate, leaving qb on top.
-  focusTerminalApp().catch((err) => console.warn(`[daemon] focus failed: ${err.message}`));
-  // -B = no tmux popup border (the inner opentui box already draws one).
-  // -w/-h = popup size as % of pane.
+  focusTerminalApp(rexApp ? "Rex" : undefined).catch((err) => console.warn(`[daemon] focus failed: ${err.message}`));
+  // Both stay until the window is gone. For tmux, -B = no border (the inner
+  // opentui box already draws one), -w/-h = popup size as % of pane.
   const proc = spawn({
-    cmd: [TMUX_BIN, "display-popup", "-E", "-B", "-d", process.cwd(), "-w", "70%", "-h", "60%", ...extraArgs, popupCmd],
+    cmd: rexApp
+      ? rexWindow(rexApp, ["/bin/sh", "-c", 'exec "$@" 2>"$0"', logFile, ...popupArgv])
+      : [TMUX_BIN, "display-popup", "-E", "-B", "-d", process.cwd(), "-w", "70%", "-h", "60%", ...(session ? ["-t", `=${session}:`] : []), popupCmd],
     stdout: "pipe",
     stderr: "pipe",
   });
-  proc.exited.then((code) => {
+  proc.exited.then(async (code) => {
     if (code !== 0) {
       new Response(proc.stderr).text()
         .then((err) => console.warn(`[daemon] popup ${id.slice(0, 8)} exit ${code}: ${err.slice(0, 200)} (also see ${logFile})`))
         .catch(() => {});
+      // Rex is there but opened nothing: nobody was asked yet.
+      if (rexApp && !(await rexOpened(proc.stdout))) return spawnPopup(id, false);
     }
     onPopupExited(id, code);
   }).catch(() => onPopupExited(id, -1));
 }
 
-// Auto-reject the entry if the popup died without posting /decision (tmux
-// silent-drop, crash, SIGKILL, terminal close), then advance the queue.
+// Auto-reject the entry if the popup died without posting /decision (window
+// closed, tmux silent-drop, crash, SIGKILL), then advance the queue.
 // Double-resolve is guarded inside resolver, so this is safe if /decision
 // already landed.
-function onPopupExited(id: string, code: number): void {
+function onPopupExited(id: string, code: number, error = `popup exited without decision (code ${code})`): void {
   const entry = queue.get(id);
   if (entry && !entry.resolved) {
-    console.warn(`[daemon] popup ${id.slice(0, 8)} exited without /decision (code ${code}), auto-rejecting`);
-    entry.resolver({ decision: "reject", error: `popup exited without decision (code ${code})` });
+    console.warn(`[daemon] ${id.slice(0, 8)} auto-rejected: ${error}`);
+    entry.resolver({ decision: "reject", error });
   }
   if (currentPopupId === id) {
     currentPopupId = null;
@@ -277,29 +274,27 @@ function onPopupExited(id: string, code: number): void {
 async function findAttachedTmuxSession(): Promise<string | null> {
   try {
     const proc = spawn({
-      cmd: [TMUX_BIN, "list-sessions", "-F", "#{session_name} #{?session_attached,attached,detached}"],
+      cmd: [TMUX_BIN, "list-sessions", "-F", "#{session_attached} #{session_name}"],
       stdout: "pipe",
       stderr: "pipe",
     });
     if ((await proc.exited) !== 0) return null;
     const text = await new Response(proc.stdout).text();
-    const lines = text.trim().split("\n").filter(Boolean);
-    if (lines.length === 0) return null;
-    const attached = lines.find((l) => l.endsWith("attached"));
-    return (attached ?? lines[0])!.split(" ")[0] ?? null;
+    return /^[1-9]\d* (.+)$/m.exec(text)?.[1] ?? null;
   } catch {
     return null;
   }
 }
 
-// Bring the terminal emulator that hosts tmux to the foreground so the user
-// can immediately press a/r without alt-tabbing from the browser.
-// Inside tmux, TERM_PROGRAM is "tmux" (masking the real emulator), so we
-// instead probe System Events for the first running terminal-class app and
-// activate it. macOS only (osascript). Override via env KURA_TERM_APP.
-async function focusTerminalApp(): Promise<void> {
+// Bring the terminal app that shows the popup to the foreground so the user
+// can immediately press a/r without alt-tabbing from the browser. For tmux it
+// has to be found: inside tmux, TERM_PROGRAM is "tmux" (masking the real
+// emulator), so we instead probe System Events for the first running
+// terminal-class app and activate it, or the one KURA_TERM_APP names. macOS
+// only (osascript).
+async function focusTerminalApp(app?: string): Promise<void> {
   if (process.platform !== "darwin") return;
-  const override = process.env.KURA_TERM_APP;
+  const override = app ?? process.env.KURA_TERM_APP;
   // Detect the running terminal app first.
   const detectScript = override
     ? `return "${override}"`
@@ -340,7 +335,7 @@ end tell`.trim();
 
   // Belt #3: macOS notification with sound. Always grabs attention even if
   // both focus calls were ignored — user sees a banner + hears the chime and
-  // knows to alt-tab to Ghostty.
+  // knows to alt-tab to the terminal.
   const notifyProc = spawn({
     cmd: ["osascript", "-e", `display notification "kura needs you to approve a request" with title "kura" sound name "Glass"`],
     stdout: "ignore", stderr: "ignore",

@@ -1,5 +1,5 @@
 import { render, useKeyboard, useRenderer, useTerminalDimensions } from "@opentui/solid";
-import { createMemo, createSignal, Show, For, onCleanup, onMount } from "solid-js";
+import { createEffect, createMemo, createSignal, Show, For, onCleanup, onMount } from "solid-js";
 import { bytesToHex } from "viem";
 import type { Address, BalanceDiff, PendingRequest, RiskFinding, RiskLevel, RiskResult, SimulationResult } from "../core/types.ts";
 import type { SemanticTx } from "../core/decode-tx.ts";
@@ -173,7 +173,17 @@ export function Popup(props: PopupProps) {
   const [calldataScroll, setCalldataScroll] = createSignal(0);
   const [fees, setFees] = createSignal<FeeData | null>(null);
   const renderer = useRenderer();
-  const opened = Date.now();
+  // When it came on the screen. A window that is drawn later than it starts gets
+  // its real size at that moment. The renderer passes a new size on a little
+  // later, so listen to the terminal too.
+  let opened = Date.now();
+  const drawn = () => { opened = Date.now(); };
+  const size = useTerminalDimensions();
+  createEffect(() => { size(); drawn(); });
+  onMount(() => {
+    process.on("SIGWINCH", drawn);
+    onCleanup(() => process.off("SIGWINCH", drawn));
+  });
 
   // Fetch current network fee data (gas price + EIP-1559 fields) so we can
   // display gas cost in ETH alongside the gas units. One-shot fetch on mount.

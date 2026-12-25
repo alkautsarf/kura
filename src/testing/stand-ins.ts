@@ -72,7 +72,16 @@ interface FakePopup { id: string; close: () => void }
 export const terminal = {
   popups: [] as FakePopup[],
   raised: 0,
-  // Set to make the search for a tmux session wait.
+  // Which terminals are open.
+  rex: true,
+  tmux: "0 away\n1 test\n",
+  apps: [] as unknown[],
+  sessions: null as { session_id: string }[] | null,
+  // Rex answers but opens no window.
+  rexFull: false,
+  // Every window that was opened, as it was asked for.
+  opened: [] as string[][],
+  // Set to make the search for a terminal wait.
   sessionLookup: undefined as Promise<void> | undefined,
 };
 
@@ -81,17 +90,28 @@ function program(stdout: string, exited: Promise<number> = Promise.resolve(0)): 
   const text = (s: string) => new Response(s).body;
   return { stdout: text(stdout), stderr: text(""), stdin: undefined, exited, kill: () => {} };
 }
+function popup(cmd: string[], id: string): unknown {
+  const exit = Promise.withResolvers<number>();
+  terminal.opened.push(cmd);
+  terminal.popups.push({ id, close: () => exit.resolve(0) });
+  return program("", exit.promise);
+}
+export const REX_APP = { client_id: "client:mac", info: { kind: "app", platform: "macos" }, principal: { transport: "unix" }, connection_state: "connected", session_ids: ["session:mine"] };
 function fakeSpawn(options: { cmd: string[] }): unknown {
   const [bin = "", ...args] = options.cmd;
   if (bin === process.env.KURA_SIGNER || bin === "openssl") return realSpawn(options as never);
   switch (basename(bin)) {
     case "tmux": {
-      if (args[0] === "list-sessions") return program("test attached\n", (terminal.sessionLookup ?? Promise.resolve()).then(() => 0));
+      if (args[0] === "list-sessions") return program(terminal.tmux, (terminal.sessionLookup ?? Promise.resolve()).then(() => (terminal.tmux ? 0 : 1)));
       if (args[0] !== "display-popup") break;
-      const id = /popup ([0-9a-f-]{36})/.exec(args.at(-1)!)![1]!;
-      const exit = Promise.withResolvers<number>();
-      terminal.popups.push({ id, close: () => exit.resolve(0) });
-      return program("", exit.promise);
+      return popup(options.cmd, /popup ([0-9a-f-]{36})/.exec(args.at(-1)!)![1]!);
+    }
+    case "rex": {
+      if (args.includes("client.list")) return program(JSON.stringify({ clients: terminal.apps }), (terminal.sessionLookup ?? Promise.resolve()).then(() => (terminal.rex ? 0 : 4)));
+      if (args.includes("session.list")) return program(JSON.stringify({ sessions: terminal.sessions }));
+      if (!args.includes("do")) break;
+      if (terminal.rexFull) return program("", Promise.resolve(1));
+      return popup(options.cmd, JSON.parse(args.at(-1)!).command.at(-1));
     }
     case "osascript":
       terminal.raised += 1;
@@ -293,6 +313,12 @@ export async function settle(): Promise<void> {
   await Bun.sleep(30);
   terminal.popups.length = 0;
   terminal.raised = 0;
+  terminal.opened.length = 0;
+  terminal.rex = true;
+  terminal.rexFull = false;
+  terminal.tmux = "0 away\n1 test\n";
+  terminal.apps = [REX_APP];
+  terminal.sessions = [{ session_id: "session:first" }];
   chain.sent.length = 0;
   simulation.from.length = 0;
   simulation.reason = undefined;
