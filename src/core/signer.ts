@@ -392,7 +392,8 @@ export async function signAndSend(input: SignSendInput, guard: SignGuard): Promi
     txHash,
     to: input.to,
     recipient: input.recipient,
-  });
+    // It is on its way: a full disk must not turn that into "not sent".
+  }).catch((err) => console.error(`[daemon] could not log ${txHash}: ${errorWords(err)}`));
   if (unclear) throw unclear;
   return { txHash };
 }

@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import { encodeFunctionData, erc20Abi, parseAbi } from "viem";
+import { encodeFunctionData, erc20Abi, hashTypedData, parseAbi } from "viem";
 import { LONG_TOKEN, NFT, SILENT_TOKEN, TALKING_TOKEN } from "../testing/stand-ins.ts";
-import { describeTypedData, encodeErc20Transfer, describeTx, sentAlong, typedDataProblem } from "./decode-tx.ts";
+import { describeTypedData, encodeErc20Transfer, describeTx, sentAlong, signedData, typedDataProblem } from "./decode-tx.ts";
 
 const SPENDER = "0x00000000000000000000000000000000000000dd";
 const HOLDER = "0x00000000000000000000000000000000000000aa";
@@ -245,4 +245,18 @@ test("ETH that goes out with a call is named unless the description has it", asy
   expect(sentAlong(undefined, "0x1", "ETH")).toBe("sends 0.000000000000000001 ETH with this call");
   for (const none of [undefined, null, "", "0", "0x0", 0]) expect(sentAlong(undefined, none, "ETH")).toBeUndefined();
   expect(sentAlong(undefined, "much", "ETH")).toBe("sends an amount that cannot be read");
+});
+
+test("the signed part of typed data signs like all of it, and holds nothing else", () => {
+  const types = { Order: fields("Line[2][] lines,Line first,string note"), Line: fields("uint256 amount,Order[] deeper"), Unused: fields("bool x") };
+  const line = (n: number, deeper: object[] = []) => ({ amount: n, deeper, bonus: "x" }), inner = { lines: [], first: line(9), note: "in", more: 1 };
+  const data = { types, primaryType: "Order", domain: { name: "Test", chainId: 1, gift: 1 }, message: { lines: [[line(1), line(2, [inner])]], first: line(3), note: "out", youReceive: "all" } };
+  const signed = signedData(JSON.stringify(data))!;
+  expect(signed).toEqual({
+    primaryType: "Order", domain: { name: "Test", chainId: 1 }, more: true, types: ["Order(Line[2][] lines, Line first, string note)", "Line(uint256 amount, Order[] deeper)"],
+    message: { lines: [[{ amount: 1, deeper: [] }, { amount: 2, deeper: [{ lines: [], first: { amount: 9, deeper: [] }, note: "in" }] }]], first: { amount: 3, deeper: [] }, note: "out" },
+  });
+  expect(hashTypedData({ types, primaryType: "Order", domain: signed.domain, message: signed.message } as never)).toBe(hashTypedData(data as never));
+  expect(signedData({ ...data, domain: signed.domain, message: signed.message })?.more).toBe(false);
+  expect(signedData("{")).toBeUndefined();
 });

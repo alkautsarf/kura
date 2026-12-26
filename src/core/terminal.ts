@@ -116,6 +116,12 @@ export function disableTerminalNotifications(): void {
   try { writeSync(1, DISABLE_NOTIFICATIONS); } catch {}
 }
 
+// Only those that report another colour scheme or size, for while the renderer runs:
+// it still hears when he comes back to the window.
+export function disableThemeReports(): void {
+  try { writeSync(1, "\x1b[?996l\x1b[?2031l\x1b[?2048l"); } catch {}
+}
+
 // Renderer registry. App.onMount registers the live renderer here so quit()
 // can destroy it cleanly on signals fired from terminal.ts (which knows
 // nothing about opentui itself). Null when no renderer is active.
@@ -135,12 +141,21 @@ export function setActiveRenderer(r: unknown): void {
   activeRenderer = r;
 }
 
+// What takes our pictures off the terminal (look/stage.ts). Written before the
+// renderer goes, in its own order, and once more at the very end: that covers a
+// process.exit that did not come through quit().
+let farewell = () => "";
+export function onLeaving(says: () => string): void {
+  farewell = says;
+}
+
 let quitting = false;
 
 // Single shutdown path. Order matters and is the whole point of this file:
 //   1. disable async notification modes (996/2031/2048/etc) so the next
 //      writes the renderer emits during destroy don't trigger new ?997
 //      floods that would arrive AFTER process.exit and leak into the shell;
+//      our pictures go now too, while their screen is still there;
 //   2. opentui.destroy flushes the native render pipeline and exits the
 //      alt screen via the Zig binding (synchronous);
 //   3. force-call finalizeDestroy IF the renderer was mid-frame: plain
@@ -161,8 +176,11 @@ export function quit(code: number = 0): void {
       destroy?: () => void;
       finalizeDestroy?: () => void;
       isDestroyed?: boolean;
+      writeOut?: (s: string) => void;
     } | null;
     if (r && !r.isDestroyed) {
+      const bye = farewell();
+      if (bye) r.writeOut?.(bye);
       r.destroy?.();
       // If destroy deferred to the render loop because a frame was in
       // flight, force the synchronous teardown ourselves. finalizeDestroy
@@ -184,7 +202,7 @@ export function restoreTerminal(): void {
     // Idempotent with disableTerminalNotifications() (which the TUI calls
     // before renderer.destroy() to close the race-window during destroy's
     // cleanup writes). Sending the disable sequence twice is harmless.
-    writeSync(1, DISABLE_NOTIFICATIONS);
+    writeSync(1, DISABLE_NOTIFICATIONS + farewell());
 
     const isTty = process.stdin.isTTY;
     if (isTty) {

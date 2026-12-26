@@ -120,6 +120,7 @@ test("data that is not hex, or not what its types say, never comes up", async ()
   const { call } = await import("../testing/stand-ins.ts");
   const post = (body: object) => call("/requests", { chainId: 8453, source: "cli:send", ...body });
   expect((await post({ kind: "eth_sendTransaction", payload: { to: main.address, data: "0xzz" } })).status).toBe(400);
+  for (const to of [123, true, {}, "studio.eth", "0x12"]) expect((await post({ kind: "eth_sendTransaction", payload: { to, data: "0x" } })).status).toBe(400);
   const data = { domain: { name: [80, 101], chainId: 1 }, types: { EIP712Domain: [{ name: "name", type: "string" }, { name: "chainId", type: "uint256" }], Note: [] }, primaryType: "Note", message: {} };
   expect((await post({ kind: "eth_signTypedData_v4", payload: { params: [main.address, JSON.stringify(data)] } })).status).toBe(400);
   expect(touchId.log()).toEqual([]);

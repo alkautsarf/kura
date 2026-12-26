@@ -54,13 +54,15 @@ kura reset            # clear a stuck popup pipeline (add --hard to restart the 
 
 `kura wallet migrate` rotates pre-v0.1.9 wallet entries (created with the old `security` CLI ACL) onto the new LAContext-gated path so future signs pop Touch ID instead of Mac password. Run once after `brew upgrade kura` if you have wallets predating v0.1.9.
 
-## TUI keys (home view)
+## TUI
 
-`j`/`k` move cursor on activity rows · `enter` open tx detail · `y` copy wallet address · `s` send · `r` receive (QR) · `h` history · `c` connections · `w` wallets · `N` networks · `A` all chains · `e` watch · `tab` cycle chain · `shift+tab` cycle wallet · `n` mainnet/testnet toggle · `u` toggle unverified tokens · `g` refresh · `q` quit · `esc` back from any modal
+Cards on the terminal's own ground. In a see-through terminal that draws pictures (the kitty graphics protocol: Ghostty, Kitty, Rex and others) they are tinted glass, elsewhere they are painted. Below 78x24 everything stands in one column. Light or dark follows the background of the terminal.
 
-In the tx detail view: `c` copies the hash · `o` opens the explorer · `esc` returns.
+On the home view: `j`/`k` move · `t` tokens or history · `enter` open · `y` copy address · `s` send · `r` receive (QR) · `h` history · `i` the agents' wallet · `c` connected sites · `w` wallets · `N` networks · `A` all networks · `e` live events · `tab` next network · `shift+tab` next wallet · `n` test networks · `u` unverified tokens · `g` ask again · `?` all keys · `q` quit · `esc` back
 
-In the all-chains view (`Shift+A`): `j`/`k` move · `enter` expand/collapse a chain's tokens · `g` force refresh · `esc` back. Mainnet total USD on top, per-chain rows sorted by value, testnets listed separately with native balances only (no fake USD).
+A transaction: `c` copies the hash · `o` opens the explorer · `tab` its data.
+
+All networks: `enter` goes into the tokens of one, `esc` comes back out. The total counts real networks only and says what it leaves out.
 
 ## Architecture
 
@@ -70,9 +72,9 @@ In the all-chains view (`Shift+A`): `j`/`k` move · `enter` expand/collapse a ch
 
 **TUI** (`kura`): opentui+solid renderer, multi-screen router. Subscribes to daemon SSE so events appear without polling.
 
-**Popup** (spawned by daemon): also opentui+solid. Spawns immediately; preprocess (Tenderly + GoPlus + risk + semantic decode) runs in the background and the popup polls `/requests/:id` to refresh as enrichment arrives. Outcome view shows the semantic action ("Approve 0.5 USDC to Permit2", "Swap via Uniswap V4 Universal Router"), contract label + truncated address, spender info, and predicted balance diffs (tokens and NFTs from the transfer logs of the Tenderly simulation, the coin from its balance diff; `j`/`k` scroll when they do not fit). Risk badge from a 10-rule engine. `[a]` approve / `[r]` reject / `[tab]` outcome ↔ calldata view / `[q]` cancel. The top row names the wallet that signs. The popup closes by itself when its request is taken back: by a reject, `kura reset`, or a caller that went away (a closed tab), which counts until the moment of signing. Calldata view shows the raw bytes (or pretty-printed EIP-712 JSON for typed-data signs). Steals focus to your terminal app on spawn (osascript + macOS notification).
+**Popup** (spawned by daemon): also opentui+solid. Spawns immediately; preprocess (Tenderly + GoPlus + risk + semantic decode) runs in the background and the popup polls `/requests/:id` to refresh as enrichment arrives. It asks one question ("Swap ETH for USDC?") and says what leaves and what arrives (tokens and NFTs from the transfer logs of the Tenderly simulation, the coin from its balance diff), who gets it with the whole address, who asks, which wallet signs, the network, the fee and what the checks found. `a` approves, `r` or `esc` rejects, `tab` shows the raw data. `a` counts only when the checks are through and everything was on the screen once (`j` reads on), and no key decides in the first moment or right after another one. A dangerous one needs `YES`, typed. The popup closes by itself when its request is taken back: by a reject, `kura reset`, or a caller that went away (a closed tab), which counts until the moment of signing. Steals focus to your terminal app on spawn (osascript + macOS notification).
 
-**Qutebrowser shim** (`~/.qutebrowser/greasemonkey/kura.user.js`): announces kura via EIP-6963, masquerades as MetaMask, routes JSON-RPC through `GM.xmlHttpRequest` to the daemon. Per-install secret in `X-Kura-Key`. Authorization is per-origin and lives in the daemon (`~/.kura/state.json`), not the page: an approved connect pins the wallet and chain for that origin, and the provider rehydrates from `GET /session` on load so `eth_accounts` survives a reload without re-prompting (wagmi's reconnect needs a non-empty `eth_accounts`). Revoke from the TUI connections view (`c`) or the dapp's own disconnect (`wallet_revokePermissions`). Signing always uses the wallet the origin was granted, even if the global `default_wallet` changes afterwards. Regenerate with `kura install-shim` after upgrading — the daemon does not rewrite the userscript.
+**Qutebrowser shim** (`~/.qutebrowser/greasemonkey/kura.user.js`): announces kura via EIP-6963, masquerades as MetaMask, routes JSON-RPC through `GM.xmlHttpRequest` to the daemon. Per-install secret in `X-Kura-Key`. Authorization is per-origin and lives in the daemon (`~/.kura/state.json`), not the page: an approved connect pins the wallet and chain for that origin, and the provider rehydrates from `GET /session` on load so `eth_accounts` survives a reload without re-prompting (wagmi's reconnect needs a non-empty `eth_accounts`). Revoke from the connected sites in the TUI (`c`) or the dapp's own disconnect (`wallet_revokePermissions`). Signing always uses the wallet the origin was granted, even if the global `default_wallet` changes afterwards. Regenerate with `kura install-shim` after upgrading — the daemon does not rewrite the userscript.
 
 **Keys**: stored in macOS Keychain at `xyz.<wallet>.kura`. The Swift `kura-signer` binary gates every read through `LAContext.evaluatePolicy(.deviceOwnerAuthentication)`, so each signature pops a Touch ID prompt with a meaningful reason ("kura: Approve 0.5 USDC to Permit2 on Base (main)", "kura: Swap via Uniswap V4 Universal Router on Base (main)", "kura: Permit2: let Uniswap V4 Universal Router spend unlimited USDC (main)"). Description is computed by the semantic tx decoder (`src/core/decode-tx.ts`) before signing. Mac password is the automatic fallback when biometry is hardware-disabled. Brew installs `kura-signer` alongside `kura` (since v0.1.10) so this works out of the box. For dev (`bun run dev`), build the Swift signer once: `cd swift && swift build -c release`. Without it, the runtime falls back to plain `security` CLI with Mac password on every read.
 
@@ -202,3 +204,5 @@ CI builds darwin-arm64 + linux-x64 binaries on every `v*` tag. macOS binaries ge
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+The large figures are drawn from [Ioskeley Mono](https://github.com/ahatem/IoskeleyMono), SIL Open Font License 1.1.

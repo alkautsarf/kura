@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-27
+
+### Added
+- A new look: cards of tinted glass on the terminal's own ground, the total in large figures, light and dark after the terminal. Terminals that draw no pictures get painted cards, small windows one column.
+- The agents' wallet has a screen (`i`): what it has, who did what, and why something was refused. `x` stops it.
+- `?` shows all keys. `t` goes from the history to the tokens on home.
+- Send says what will happen before it asks: who gets it, what it is worth, what you keep. The result stays on the screen.
+- The approval window says what you keep, names the whole address of who gets it and of the wallet, and shows an order that comes with a permit.
+
+### Changed
+- An approval counts only when the checks are through and all of it was on the screen once, and not in the first moment or right after another key. A dangerous one needs `YES`, typed.
+- Links open in the default browser.
+
+### Fixed
+- After a change of network or wallet no old numbers stand under the new name.
+- A window that changes its size for a moment is drawn whole again.
+- `Studio.eth` with a capital letter is looked up whole.
+
 ## [0.4.2] - 2026-12-26
 
 ### Changed
@@ -211,6 +229,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `encodeErc20Transfer(to, amount)` extracted to `core/decode-tx.ts`; CLI and TUI now share one ERC20 transfer encoder.
 - `DEFAULT_HOT_CAPABILITIES` constant + `mergeChains(hot)` helper added to `core/chains.ts` so CLI and TUI add flows can't drift on capability defaults.
 
+[0.5.0]: https://github.com/alkautsarf/kura/releases/tag/v0.5.0
 [0.4.2]: https://github.com/alkautsarf/kura/releases/tag/v0.4.2
 [0.4.1]: https://github.com/alkautsarf/kura/releases/tag/v0.4.1
 [0.4.0]: https://github.com/alkautsarf/kura/releases/tag/v0.4.0

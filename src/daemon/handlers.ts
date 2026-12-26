@@ -262,6 +262,7 @@ export function problemWith(body: IncomingRequest): string | undefined {
   // Only a signature is read from its params.
   if (/sign/i.test(body.kind) && payload.params !== undefined && payload.params !== null && !Array.isArray(payload.params)) return "params is not a list";
   if ((payload.to as unknown) === "") payload.to = null;
+  if (payload.to !== undefined && payload.to !== null && !(typeof payload.to === "string" && /^0x[0-9a-f]{40}$/i.test(payload.to))) return "to is not an address";
   // `input` is another name for the same bytes.
   const { input } = payload;
   if (input !== undefined && input !== null) {

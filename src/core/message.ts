@@ -13,14 +13,15 @@ const INVISIBLE = /[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\u2028\u2029\u28
 // Within an emoji two of them only choose how it is drawn.
 const EMOJI = /\p{Extended_Pictographic}\p{Emoji_Modifier}?\ufe0f?(?:\u200d\p{Extended_Pictographic}\p{Emoji_Modifier}?\ufe0f?)*|[0-9#*]\ufe0f\u20e3/gu;
 
-// The text with those written out (\u202e), apart from line breaks and tabs.
+// A character as its number: \u202e.
+export function writtenOut(c: string): string {
+  const code = c.codePointAt(0)!.toString(16);
+  return code.length > 4 ? `\\u{${code}}` : `\\u${code.padStart(4, "0")}`;
+}
+
+// The text with those written out, apart from line breaks and tabs.
 export function showInvisible(text: string): string {
-  const escaped = (part: string) =>
-    part.replace(INVISIBLE, (c) => {
-      if (c === "\n" || c === "\t") return c;
-      const code = c.codePointAt(0)!.toString(16);
-      return code.length > 4 ? `\\u{${code}}` : `\\u${code.padStart(4, "0")}`;
-    });
+  const escaped = (part: string) => part.replace(INVISIBLE, (c) => (c === "\n" || c === "\t" ? c : writtenOut(c)));
   let out = "";
   let from = 0;
   for (const m of text.matchAll(EMOJI)) {

@@ -68,6 +68,17 @@ export interface SemanticTx {
   tokenOut?: TokenSummary;
   unlimited?: boolean;
   allows?: Allows;
+  // How long a Permit2 allowance lasts, in words.
+  until?: string;
+}
+
+// The end of a Permit2 allowance, in words. Undefined where none is named.
+export function lasts(expiration: unknown): string | undefined {
+  let s: number;
+  try { s = Number(BigInt(expiration as string)); } catch { return undefined; }
+  if (s === 0) return "only right now";
+  if (s >= 1e11) return "with no end date";
+  return `until ${new Date(s * 1000).toLocaleDateString("en-US", { year: "numeric", month: "long", day: "numeric" })}`;
 }
 
 // What an approval or a permit lets its spender take; "transfer": whoever has
@@ -243,7 +254,7 @@ async function fromDecoded(
 
   // Permit2's own approve names the token.
   if (fn === "approve" && args.length === 4 && isPermit2(input.to!)) {
-    const [token, spender, amount] = args as [Address, Address, bigint];
+    const [token, spender, amount, expiration] = args as [Address, Address, bigint, number];
     const meta = await getTokenMeta(input.chainId, token);
     const allows = allowed(amount, meta), unlimited = allows === "unlimited";
     const label = getContractLabel(input.chainId, spender) ?? undefined;
@@ -257,6 +268,7 @@ async function fromDecoded(
       spender: { address: spender, label },
       unlimited,
       allows,
+      until: lasts(expiration),
     };
   }
 
@@ -477,14 +489,14 @@ function fieldsOf(types: Record<string, unknown>, type: string, known: Map<strin
 // from the page: only what the data holds is looked at, and no deeper than a
 // description reads.
 const DEEPEST = 3;
-function signedFields(types: Record<string, unknown>, type: string, value: unknown, depth = 0, known = new Map<string, Fields>()): Record<string, unknown> {
+function signedFields(types: Record<string, unknown>, type: string, value: unknown, depth = 0, known = new Map<string, Fields>(), deepest = DEEPEST): Record<string, unknown> {
   if (!value || typeof value !== "object") return {};
   const fields = fieldsOf(types, type, known);
   return Object.fromEntries(Object.entries(value).filter(([name]) => fields.has(name)).map(([name, v]) => {
     const inner = fields.get(name)!.replace(/\[.*$/, "");
-    if (!v || typeof v !== "object" || !Array.isArray(types[inner]) || depth === DEEPEST) return [name, v];
-    const signed = (x: unknown) => signedFields(types, inner, x, depth + 1, known);
-    return [name, Array.isArray(v) ? v.map(signed) : signed(v)];
+    if (!v || typeof v !== "object" || !Array.isArray(types[inner]) || depth === deepest) return [name, v];
+    const signed = (x: unknown): unknown => (Array.isArray(x) ? x.map(signed) : signedFields(types, inner, x, depth + 1, known, deepest));
+    return [name, signed(v)];
   }));
 }
 
@@ -522,6 +534,23 @@ export function typedDataProblem(json: unknown): string | undefined {
   } catch {
     return "typed data cannot be read";
   }
+}
+
+// Everything a signature of typed data is about, and nothing else, for somebody who
+// reads it. The types as EIP-712 writes them, first that of the message. `more`: the
+// message or the domain hold something that is not signed.
+export interface SignedData { primaryType: string; message: Record<string, unknown>; domain: Record<string, unknown>; types: string[]; more: boolean }
+export function signedData(json: unknown): SignedData | undefined {
+  const obj = (typeof json === "string" ? safeJson(json) : json) as TypedData | null;
+  if (!obj?.types) return undefined;
+  const primaryType = String(obj.primaryType), known = new Map<string, Fields>();
+  const all = { EIP712Domain: getTypesForEIP712Domain({ domain: obj.domain }), ...obj.types } as Record<string, unknown>;
+  const message = signedFields(all, primaryType, obj.message, 0, known, Infinity), domain = signedFields(all, "EIP712Domain", obj.domain, 0, known, Infinity);
+  // Of the types only those the message is made of are signed.
+  const names = new Set([primaryType]);
+  for (const name of names) for (const type of fieldsOf(all, name, known).values()) if (Array.isArray(all[type.replace(/\[.*$/, "")])) names.add(type.replace(/\[.*$/, ""));
+  const types = [...names].map((name) => `${name}(${[...fieldsOf(all, name, known)].map(([field, type]) => `${type} ${field}`).join(", ")})`);
+  return { primaryType, message, domain, types, more: JSON.stringify([message, domain]) !== JSON.stringify([obj.message ?? {}, obj.domain ?? {}]) };
 }
 
 function signedDomain(data: TypedData): Record<string, unknown> {
