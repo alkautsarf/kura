@@ -79,6 +79,8 @@ const BEHIND_S = 30;
 const COMPARE_MS = 700;
 // The same by the clock, for one that has nothing to compare with.
 const STALE_S = 120;
+// A block from the future says nothing about how fresh an address is.
+const AHEAD_S = 60;
 
 interface Seen { route: RpcRoute; id?: number; time?: number; err?: Error }
 async function see(route: RpcRoute): Promise<Seen> {
@@ -118,20 +120,22 @@ export async function getArchiveClient(chainId: number): Promise<PublicClient> {
 // `through`: the addresses a transaction can be made and sent with, the best
 // first. Its number, its fees and the balance have to come from the same node, so
 // it has to be on the right network and up to date. `all`: also those that did
-// not answer in time, to ask what became of a transaction.
-export async function chooseRoutes(chain: KuraChainConfig): Promise<{ through: string[]; all: string[] }> {
-  const { right, silent } = await sorted(chain);
+// not answer in time, to ask what became of a transaction. `fresh`: whose word
+// counts beside that of the one that sends.
+export interface Routes { through: string[]; all: string[]; fresh: string[] }
+export async function chooseRoutes(chain: KuraChainConfig): Promise<Routes> {
+  const { right, silent, fresh } = await sorted(chain);
   const through = [...right, ...silent.filter((r) => r.paid)].map((r) => r.url);
-  return { through, all: [...new Set([...through, ...silent.map((r) => r.url)])] };
+  return { through, all: [...new Set([...through, ...silent.map((r) => r.url)])], fresh: fresh.map((r) => r.url) };
 }
 
-async function sorted(chain: KuraChainConfig): Promise<{ right: RpcRoute[]; silent: RpcRoute[] }> {
+async function sorted(chain: KuraChainConfig): Promise<{ right: RpcRoute[]; silent: RpcRoute[]; fresh: RpcRoute[] }> {
   const all = await chainRoutes(chain);
   // One that costs credit is asked only when the free one has no fresh block.
   const free = all.filter((r) => !r.paid);
   if (free.length && free.length < all.length) {
     const one = await see(free[0]!);
-    if (one.id === chain.id && Date.now() / 1000 - one.time! < STALE_S) return { right: free, silent: all.filter((r) => r.paid) };
+    if (one.id === chain.id && Math.abs(Date.now() / 1000 - one.time!) < STALE_S) return { right: free, silent: all.filter((r) => r.paid), fresh: all };
   }
   const routes = all;
   const seen: Seen[] = [];
@@ -148,11 +152,15 @@ async function sorted(chain: KuraChainConfig): Promise<{ right: RpcRoute[]; sile
     const other = came.find((s) => s.id !== undefined);
     throw other ? new Error(`the RPC of ${chain.name} is for network ${other.id}, not ${chain.id}`) : came[0]!.err!;
   }
-  const newest = Math.max(...right.map((s) => s.time));
-  const current = right.filter((s) => newest - s.time <= BEHIND_S);
+  // Only when another one goes by this clock: else the clock may be the wrong one.
+  const local = Date.now() / 1000;
+  const sound = right.some((s) => Math.abs(s.time - local) <= AHEAD_S) ? right.filter((s) => s.time <= local + AHEAD_S) : right;
+  const newest = Math.max(...sound.map((s) => s.time));
+  const current = sound.filter((s) => newest - s.time <= BEHIND_S);
   return {
     right: [...current, ...right.filter((s) => !current.includes(s))].map((s) => s.route),
     silent: routes.filter((_, n) => seen[n]?.id === undefined),
+    fresh: current.map((s) => s.route),
   };
 }
 

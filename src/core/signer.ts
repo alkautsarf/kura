@@ -1,8 +1,8 @@
-import { TransactionNotFoundError, createPublicClient, createWalletClient, formatUnits, http, keccak256, type Hex, type Address } from "viem";
+import { TransactionNotFoundError, createPublicClient, createWalletClient, formatUnits, http, keccak256, parseEther, type Hex, type Address } from "viem";
 import { privateKeyToAccount, type PrivateKeyAccount } from "viem/accounts";
 import { getKnownChain, isLocalChain } from "./chains.ts";
 import { refreshRpcSettings } from "./providers.ts";
-import { chooseRoutes } from "./rpc.ts";
+import { chooseRoutes, type Routes } from "./rpc.ts";
 import { errorWords } from "./error-words.ts";
 import { readWalletKey } from "./keychain.ts";
 import { logAudit } from "./audit-log.ts";
@@ -139,29 +139,59 @@ export function forgetNumbers(): void {
 
 export class NotCounted extends Error {}
 
+const JUMP = 20;
+const countOf = (url: string, address: Address) =>
+  createPublicClient({ transport: http(url, { timeout: 5_000, retryCount: 1, retryDelay: 200 }) }).getTransactionCount({ address, blockTag: "pending" });
+
+// What a transaction may cost at most, in the coin of the network, when a public
+// address names the fees. Above the first amount another address has to name fees
+// like it. When there is none to ask, the second is the limit.
+const FEES: Record<number, [string, string]> = {
+  1: ["0.005", "0.5"], 8453: ["0.0005", "0.05"], 42161: ["0.0005", "0.05"], 56: ["0.002", "0.1"], 143: ["20", "1000"],
+};
+
+async function checkFee(chain: { id: number; name: string; symbol: string }, tx: { gas?: bigint; maxFeePerGas?: bigint; gasPrice?: bigint }, others: string[]): Promise<void> {
+  const limits = FEES[chain.id], price = tx.maxFeePerGas ?? tx.gasPrice ?? 0n;
+  const cost = (tx.gas ?? 0n) * price;
+  if (!limits || cost <= parseEther(limits[0])) return;
+  const theirs = (await Promise.all(others.map((url) =>
+    createPublicClient({ transport: http(url, { timeout: 4_000, retryCount: 0 }) }).getGasPrice().catch(() => undefined)))).filter((n) => n !== undefined);
+  const agrees = theirs.some((n) => price <= n * 4n);
+  if (agrees || (!theirs.length && cost <= parseEther(limits[1]))) return;
+  throw new Error(`the fee would be up to ${formatUnits(cost, 18)} ${chain.symbol}, far above what ${chain.name} usually costs: not signed. Try again in a minute, or name an address of your own with kura rpc set ${chain.id}`);
+}
+
 // The next number, and the address to send through. `all` are asked what became
 // of an earlier transaction, also those that nothing is sent through.
-async function nextNumber(through: string[], all: string[], chain: { id: number; name: string }, address: Address): Promise<{ nonce: number; url: string; ahead: boolean }> {
+async function nextNumber({ through, all, fresh }: Routes, chain: { id: number; name: string }, address: Address): Promise<{ nonce: number; url: string; ahead: boolean }> {
   const key = `${chain.id} ${address}`, numbers = sentNumbers.get(key);
   const deadline = Date.now() + CATCH_UP_MS;
   for (;;) {
     let count: number | undefined, url = "", failed: unknown;
     for (url of through) {
-      count = await createPublicClient({ transport: http(url, { timeout: 5_000, retryCount: 1, retryDelay: 200 }) })
-        .getTransactionCount({ address, blockTag: "pending" }).catch((err) => { failed ??= err; return undefined; });
+      count = await countOf(url, address).catch((err) => { failed ??= err; return undefined; });
       if (count !== undefined) break;
     }
     if (count === undefined) throw failed;
     const top = highest.get(key);
+    // A jump needs a second word: a number far ahead would wait for all those
+    // between.
+    if (count > (top?.count ?? 0) + JUMP) {
+      const heard = await Promise.all(fresh.filter((u) => u !== url).map((u) => countOf(u, address).catch(() => undefined)));
+      const second = heard.filter((n) => n !== undefined);
+      if (second.length && !second.some((n) => Math.abs(n - count!) <= JUMP)) throw new NotCounted(`the addresses of ${chain.name} do not agree on the number of the next transaction (${[count, ...second].join(", ")}): try again in a minute`);
+    }
     if (!top || count >= top.count || Date.now() - top.at > DROPPED_UNSURE_MS) highest.set(key, { count, at: Date.now() });
     // Those that this address does not count, but that are on their way.
     let nonce = count, wait = 0;
     for (;;) {
       const sent = numbers?.get(nonce);
       if (!sent) {
-        // Not one of kura's, but another address counted it.
-        if (nonce >= highest.get(key)!.count) break;
-        nonce++;
+        // Not kura's, but another address counted it: on to the next of kura's,
+        // or behind the last one counted.
+        const most = highest.get(key)!.count;
+        if (nonce >= most) break;
+        nonce = Math.min(most, ...[...(numbers?.keys() ?? [])].filter((n) => n > nonce));
         continue;
       }
       const { by, sure } = await whoKnows(sent.hash, all);
@@ -242,7 +272,7 @@ export async function sendFrom(
   account: PrivateKeyAccount,
   input: Transaction,
   guard: SignGuard,
-  { rpcUrl, others = [], timeout = 5_000, retries = 2, signed }: { rpcUrl?: string; others?: string[]; timeout?: number; retries?: number; signed?: (hash: Hex, nonce: number) => void } = {},
+  { rpcUrl, others = [], fresh = [], timeout = 5_000, retries = 2, signed }: { rpcUrl?: string; others?: string[]; fresh?: string[]; timeout?: number; retries?: number; signed?: (hash: Hex, nonce: number) => void } = {},
 ): Promise<Hex> {
   await refreshRpcSettings({ now: true });
   const chain = getKnownChain(input.chainId);
@@ -250,12 +280,13 @@ export async function sendFrom(
   const wanted = { to: input.to?.toLowerCase() || undefined, data: (input.data ?? "0x").toLowerCase(), value: input.value ? BigInt(input.value) : 0n };
 
   // Everything about it comes from the one address that sends it.
-  const send = async (through: string[], all: string[]): Promise<Hex> => {
+  const send = async (routes: Routes): Promise<Hex> => {
+    const { through, all } = routes;
     let sent: { raw: Hex; hash: Hex; nonce: number } | undefined;
     let url = through[0]!;
     try {
       // A local chain that starts again counts from the beginning.
-      const next = input.nonce !== undefined || isLocalChain(chain.id) ? undefined : await nextNumber(through, all, chain, account.address);
+      const next = input.nonce !== undefined || isLocalChain(chain.id) ? undefined : await nextNumber(routes, chain, account.address);
       if (next) url = next.url;
       const walletClient = createWalletClient({
         // viem looks up gas and fees before it signs, which can take seconds.
@@ -267,6 +298,7 @@ export async function sendFrom(
             if (tx.chainId !== chain.id || tx.to?.toLowerCase() !== wanted.to || (tx.data ?? "0x").toLowerCase() !== wanted.data || (tx.value ?? 0n) !== wanted.value) {
               throw new Error(`the RPC of ${chain.name} answers with another transaction`);
             }
+            if (chain.publicRpcs?.some((r) => r.url === url)) await checkFee(chain, tx as never, routes.fresh.filter((u) => u !== url));
             await claimOrThrow(guard);
             const raw = await account.signTransaction(tx, options);
             sent = { raw: raw as Hex, hash: keccak256(raw as Hex), nonce: Number(tx.nonce) };
@@ -299,7 +331,7 @@ export async function sendFrom(
       if (!sent) {
         // Nothing is signed yet, so another address may do it from the start.
         const rest = through.filter((u) => u !== url);
-        if (rest.length && noService(err)) return send(rest, all);
+        if (rest.length && noService(err)) return send({ ...routes, through: rest });
         throw err;
       }
       // The agents' wallet looks up its own.
@@ -313,9 +345,8 @@ export async function sendFrom(
   };
   // One at a time: the next one gets its number when this one has its own.
   return inLine(`${chain.id} ${account.address}`, async () => {
-    if (rpcUrl) return send([rpcUrl], [rpcUrl, ...others]);
-    const { through, all } = await chooseRoutes(chain);
-    return send(through, all);
+    if (rpcUrl) return send({ through: [rpcUrl], all: [rpcUrl, ...others], fresh });
+    return send(await chooseRoutes(chain));
   });
 }
 

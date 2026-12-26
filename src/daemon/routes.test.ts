@@ -76,6 +76,18 @@ describe("the address a transaction goes to", () => {
     serves(SECOND, ARB, now);
     expect((await chosen())[0]).toBe("PublicNode");
   });
+  test("is not one with blocks from the future", async () => {
+    serves(FIRST, ARB, now);
+    serves(SECOND, ARB, { eth_getBlockByNumber: () => block(-3_600) });
+    expect(await chosen()).toEqual(["Offchain Labs", "PublicNode"]);
+    serves(FIRST, ARB, { eth_getBlockByNumber: () => block(-3_600) });
+    serves(SECOND, ARB, now);
+    expect((await chosen())[0]).toBe("PublicNode");
+    // A clock that is slow makes no old address the better one.
+    serves(FIRST, ARB, { eth_getBlockByNumber: () => block(-90) });
+    serves(SECOND, ARB, { eth_getBlockByNumber: () => block(210) });
+    expect((await chosen())[0]).toBe("Offchain Labs");
+  });
   test("is never one of another network", async () => {
     serves(FIRST, 1, now);
     serves(SECOND, ARB, now);
@@ -118,7 +130,11 @@ const went = () => [...new Set(chain.sent)].map((raw) => parseTransaction(raw).n
 describe("a send", () => {
   test("takes number, fees and gas from the address that sends it", async () => {
     const first = serves(FIRST, ARB, now), second = serves(SECOND, ARB, now);
-    expect((await send()).txHash).toBe(keccak256(chain.sent[0]!));
+    // Only the very first number is asked of both.
+    await send();
+    count++;
+    first.length = second.length = 0;
+    expect((await send()).txHash).toBe(keccak256(chain.sent[1]!));
     expect(first).toContain("eth_sendRawTransaction");
     for (const method of ["eth_sendRawTransaction", "eth_getTransactionCount", "eth_estimateGas"]) expect(second).not.toContain(method);
   });
@@ -295,6 +311,40 @@ describe("a send", () => {
       expect(second).toContain("eth_sendRawTransaction");
     }
   }, 15_000);
+  test("with a number far ahead of what the other counts is not signed", async () => {
+    serves(FIRST, ARB, { ...now, eth_getTransactionCount: () => "0x3b9aca00" });
+    serves(SECOND, ARB, now);
+    const began = performance.now();
+    expect((await send()).error).toContain("do not agree on the number");
+    expect(performance.now() - began).toBeLessThan(3_000);
+    // And it leaves no memory of that number.
+    serves(FIRST, ARB, now);
+    await send();
+    expect(went()).toEqual([count]);
+  });
+  test("with a fee that only one address asks for is not signed", async () => {
+    const dear = { eth_getBlockByNumber: () => ({ ...block(0), baseFeePerGas: "0x9184e72a000" }), eth_maxPriorityFeePerGas: () => "0x9184e72a000", eth_gasPrice: () => "0x9184e72a000" };
+    serves(FIRST, ARB, { ...now, ...dear });
+    serves(SECOND, ARB, now);
+    expect((await send()).error).toContain("the fee would be up to");
+    expect(chain.sent).toEqual([]);
+    // Dear everywhere: then that is what it costs.
+    serves(SECOND, ARB, { ...now, ...dear });
+    expect((await send()).txHash).toBeDefined();
+  });
+  test("with a dear fee goes out when nobody else can be asked", async () => {
+    // 21000 gas at 1000 gwei: above the first amount, far below the second.
+    const dear = { eth_getBlockByNumber: () => ({ ...block(0), baseFeePerGas: "0xe8d4a51000" }), eth_gasPrice: () => "0xe8d4a51000" };
+    serves(FIRST, ARB, { ...now, ...dear });
+    serves(SECOND, ARB, down);
+    expect((await send()).txHash).toBeDefined();
+  });
+  test("asks no address that is behind for a second word", async () => {
+    count += 400;
+    serves(FIRST, ARB, now);
+    serves(SECOND, ARB, { eth_getBlockByNumber: () => block(500), eth_getTransactionCount: () => `0x${(count - 50).toString(16)}` });
+    expect((await send()).txHash).toBeDefined();
+  });
   test("that would fail is not tried elsewhere", async () => {
     serves(FIRST, ARB, { ...now, eth_estimateGas: () => { throw Object.assign(new Error("execution reverted: no"), { code: 3 }); } });
     const second = serves(SECOND, ARB, now);

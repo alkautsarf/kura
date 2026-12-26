@@ -54,8 +54,8 @@ if [ "$1" = auth ]; then echo "up $3" >> ${quoted(touchLog)}; [ -f ${quoted(touc
 if [ "$1" = store ]; then cat > ${quoted(join(home, "keys"))}/"$2"; exit 0; fi
 [ -f ${quoted(join(home, "keys"))}/"$2" ] || exit 3
 [ "$1" = has ] && exit 0
-echo "up $4" >> ${quoted(touchLog)}
 trap 'echo closed >> ${quoted(touchLog)}; exit 143' TERM
+echo "up $4" >> ${quoted(touchLog)}
 while [ -f ${quoted(touchHold)} ]; do sleep 0.02; done
 [ -f ${quoted(touchNo)} ] && exit 2
 echo touched >> ${quoted(touchLog)}

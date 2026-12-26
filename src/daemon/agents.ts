@@ -128,7 +128,7 @@ const account = (wallet: AgentsWallet) => agentsAccount(wallet).catch((err: Erro
 const LOCALS = `${LOCAL_IDS.first} to ${LOCAL_IDS.last}`;
 
 // A network on which the wallet may act, and which kura can reach.
-async function testNetwork(id: number, what: string): Promise<{ name: string; client: PublicClient; urls: string[]; all: string[] }> {
+async function testNetwork(id: number, what: string): Promise<{ name: string; client: PublicClient; urls: string[]; all: string[]; fresh: string[] }> {
   if (networkKind(id) === "real") {
     const known = getKnownChain(id)?.name ?? (Object.values(await import("viem/chains")) as { id?: number; name?: string }[]).find((c) => c.id === id)?.name;
     if (!known) throw new Refusal("unknown_network", `unknown chain ${id}: a local chain needs a number from ${LOCALS}, as in \`anvil --chain-id ${LOCAL_IDS.first}\``);
@@ -138,11 +138,11 @@ async function testNetwork(id: number, what: string): Promise<{ name: string; cl
     throw new Refusal("unknown_network", `unknown chain ${id}: add it with \`kura chain add ${id} ${isLocalChain(id) ? "http://127.0.0.1:8545" : "RPC-URL"} --yes\``);
   }
   const chain = getKnownChain(id)!;
-  const { through: urls, all } = await (chain.publicRpcs ? chooseRoutes(chain) : resolveChainRpcUrl(chain).then((u) => ({ through: [u], all: [u] }))).catch((err: Error) => { throw new Refusal("unreachable", `${chain.name} has no RPC: ${errorWords(err)}`); });
+  const { through: urls, all, fresh } = await (chain.publicRpcs ? chooseRoutes(chain) : resolveChainRpcUrl(chain).then((u) => ({ through: [u], all: [u], fresh: [] }))).catch((err: Error) => { throw new Refusal("unreachable", `${chain.name} has no RPC: ${errorWords(err)}`); });
   const client = clientOf(id, urls[0]!);
   const answers = await client.getChainId().catch((err) => { throw refusalFor(err, chain.name); });
   if (answers !== id) throw new Refusal("unreachable", `the RPC of ${chain.name} is for network ${answers}, not ${id}`);
-  return { name: chain.name, client, urls, all };
+  return { name: chain.name, client, urls, all, fresh };
 }
 
 const clientOf = (id: number, url: string) => createPublicClient({ transport: http(url, patience(id)) });
@@ -271,7 +271,7 @@ async function send(body: IncomingRequest, about: About, wallet: AgentsWallet, g
   }
   if (value < 0n || (to !== null && !/^0x[0-9a-f]{40}$/i.test(String(to)))) throw new Refusal("bad_request", "value or to does not fit");
   about.what = to ? `Call ${to}` : "Deploy contract";
-  const { name, urls, all } = await testNetwork(chainId, "this goes to");
+  const { name, urls, all, fresh } = await testNetwork(chainId, "this goes to");
   const local = isLocalChain(chainId);
   const symbol = getKnownChain(chainId)!.symbol;
   const semantic = await describeTx({ chainId, to, data, value: value.toString(), offline: true }).catch(() => undefined);
@@ -317,6 +317,7 @@ async function send(body: IncomingRequest, about: About, wallet: AgentsWallet, g
       const txHash = await sendFrom(signer, { chainId, to, data, value: value.toString(), gas: limit.toString(), ...own }, guard, {
         rpcUrl: url,
         others: all.filter((u) => u !== url),
+        fresh,
         timeout: patience(chainId).timeout,
         retries: patience(chainId).retryCount,
         signed: (hash, nonce) => { sent = { hash, nonce }; numbers.set(`${chainId} ${nonce}`, about.agent); },
