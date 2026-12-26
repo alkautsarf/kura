@@ -3,6 +3,8 @@ import { getKnownChain } from "./chains.ts";
 import { getClient } from "./rpc.ts";
 import { ankrAdvanced, hasAnkrAdvanced, getAlchemyKeyOrNull } from "./providers.ts";
 import { primePrice } from "./prices.ts";
+import { holdings } from "./holdings.ts";
+import { getTokenMeta } from "./token-meta.ts";
 
 async function getKey(): Promise<string> {
   const key = await getAlchemyKeyOrNull();
@@ -99,21 +101,26 @@ async function ankrTokenBalances(blockchain: string, chainId: number, address: A
     if (BigInt(a.balanceRawInteger) === 0n) continue;
     const price = a.tokenPrice ? Number(a.tokenPrice) : NaN;
     if (Number.isFinite(price) && price > 0) primePrice(chainId, a.contractAddress, price);
+    const token = a.contractAddress as Address;
+    const own = a.tokenDecimals === undefined || !a.tokenSymbol ? await getTokenMeta(chainId, token).catch(() => null) : null;
+    // Without them the amount means nothing.
+    const decimals = a.tokenDecimals ?? own?.decimals;
+    if (decimals === undefined) continue;
     out.push({
-      token: a.contractAddress as Address,
-      symbol: a.tokenSymbol ?? "?",
-      decimals: a.tokenDecimals ?? 18,
+      token,
+      symbol: a.tokenSymbol || own?.symbol || "?",
+      decimals,
       balance: BigInt(a.balanceRawInteger).toString(),
     });
   }
   return out;
 }
 
-export async function tokenBalances(chainId: number, address: Address): Promise<PortfolioToken[]> {
+export async function tokenBalances(chainId: number, address: Address, options: { fresh?: boolean } = {}): Promise<PortfolioToken[]> {
   const ankrChain = await hasAnkrAdvanced(chainId);
   if (ankrChain) {
     try {
-      return await ankrTokenBalances(ankrChain, chainId, address);
+      return await holdings(chainId, address, () => ankrTokenBalances(ankrChain, chainId, address), options);
     } catch {
       // fall through to Alchemy
     }

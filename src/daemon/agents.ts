@@ -6,8 +6,8 @@ import { errorWords } from "../core/error-words.ts";
 import { describeTx, describeTypedData, sentAlong, typedDataChainId, typedDataContract } from "../core/decode-tx.ts";
 import { messageBytes, messageText, shortName } from "../core/message.ts";
 import { refreshRpcSettings, resolveChainRpcUrl } from "../core/providers.ts";
-import { LOCAL_PATIENCE } from "../core/rpc.ts";
-import { sendFrom, signText, type SignGuard } from "../core/signer.ts";
+import { chooseRoutes, LOCAL_PATIENCE } from "../core/rpc.ts";
+import { freeNumber, howItSaid, isKnown, NODE_CODES, NotCounted, sendFrom, signText, type SignGuard } from "../core/signer.ts";
 import { quoted } from "../core/token-meta.ts";
 import { json, knownChain, namedAddress, problemWith, sourceToOrigin, validOrigin, type IncomingRequest, type JsonHandler } from "./handlers.ts";
 
@@ -128,7 +128,7 @@ const account = (wallet: AgentsWallet) => agentsAccount(wallet).catch((err: Erro
 const LOCALS = `${LOCAL_IDS.first} to ${LOCAL_IDS.last}`;
 
 // A network on which the wallet may act, and which kura can reach.
-async function testNetwork(id: number, what: string): Promise<{ name: string; client: PublicClient; url: string }> {
+async function testNetwork(id: number, what: string): Promise<{ name: string; client: PublicClient; urls: string[]; all: string[] }> {
   if (networkKind(id) === "real") {
     const known = getKnownChain(id)?.name ?? (Object.values(await import("viem/chains")) as { id?: number; name?: string }[]).find((c) => c.id === id)?.name;
     if (!known) throw new Refusal("unknown_network", `unknown chain ${id}: a local chain needs a number from ${LOCALS}, as in \`anvil --chain-id ${LOCAL_IDS.first}\``);
@@ -138,18 +138,20 @@ async function testNetwork(id: number, what: string): Promise<{ name: string; cl
     throw new Refusal("unknown_network", `unknown chain ${id}: add it with \`kura chain add ${id} ${isLocalChain(id) ? "http://127.0.0.1:8545" : "RPC-URL"} --yes\``);
   }
   const chain = getKnownChain(id)!;
-  const url = await resolveChainRpcUrl(chain).catch((err: Error) => { throw new Refusal("unreachable", `${chain.name} has no RPC: ${errorWords(err)}`); });
-  const client = createPublicClient({ transport: http(url, patience(id)) });
+  const { through: urls, all } = await (chain.publicRpcs ? chooseRoutes(chain) : resolveChainRpcUrl(chain).then((u) => ({ through: [u], all: [u] }))).catch((err: Error) => { throw new Refusal("unreachable", `${chain.name} has no RPC: ${errorWords(err)}`); });
+  const client = clientOf(id, urls[0]!);
   const answers = await client.getChainId().catch((err) => { throw refusalFor(err, chain.name); });
   if (answers !== id) throw new Refusal("unreachable", `the RPC of ${chain.name} is for network ${answers}, not ${id}`);
-  return { name: chain.name, client, url };
+  return { name: chain.name, client, urls, all };
 }
 
+const clientOf = (id: number, url: string) => createPublicClient({ transport: http(url, patience(id)) });
 const patience = (id: number) => (isLocalChain(id) ? LOCAL_PATIENCE : { timeout: 10_000, retryCount: 1 });
 
 // What a network said, as an answer. viem wraps the cause several times.
 function refusalFor(err: unknown, network: string): Refusal {
   if (err instanceof Refusal) return err;
+  if (err instanceof NotCounted) return new Refusal("unreachable", err.message);
   const chain: Error[] = [];
   for (let e = err; e instanceof Error; e = e.cause) chain.push(e);
   const refusal = chain.find((e) => e instanceof Refusal);
@@ -164,7 +166,7 @@ function refusalFor(err: unknown, network: string): Refusal {
   const words = (last instanceof BaseError && (last.details || last.shortMessage)) || last?.message || String(err);
   // A limit of the provider or the like, and nothing about the transaction.
   const code = chain.map((e) => (e as { code?: unknown }).code).find((c) => typeof c === "number");
-  if (!raw && code !== undefined && ![3, -32000, -32003, -32010, -32015, -32603].includes(code as number)) {
+  if (!raw && code !== undefined && !NODE_CODES.includes(code as number)) {
     return new Refusal("unreachable", `the RPC of ${network} says: ${shortName(errorWords(words), 300)}`);
   }
   // Behind the name of a contract's own error come its bytes: those are in `data`.
@@ -269,13 +271,17 @@ async function send(body: IncomingRequest, about: About, wallet: AgentsWallet, g
   }
   if (value < 0n || (to !== null && !/^0x[0-9a-f]{40}$/i.test(String(to)))) throw new Refusal("bad_request", "value or to does not fit");
   about.what = to ? `Call ${to}` : "Deploy contract";
-  const { name, client, url } = await testNetwork(chainId, "this goes to");
+  const { name, urls, all } = await testNetwork(chainId, "this goes to");
   const local = isLocalChain(chainId);
   const symbol = getKnownChain(chainId)!.symbol;
   const semantic = await describeTx({ chainId, to, data, value: value.toString(), offline: true }).catch(() => undefined);
   if (semantic) about.what = [semantic.description, sentAlong(semantic, value.toString(), symbol)].filter(Boolean).join(", ");
 
-  return inTurn(url, name, async () => {
+  // Two addresses of one network are one queue.
+  const queue = local ? urls[0]! : name;
+  const through = async (url: string): Promise<Done> => {
+    const client = clientOf(chainId, url);
+    let limit = gas;
     guard.signal.throwIfAborted();
     const refuse = (err: unknown): never => { throw refusalFor(err, name); };
     // As the chain will be after what is still on its way. One that replaces a
@@ -296,9 +302,9 @@ async function send(body: IncomingRequest, about: About, wallet: AgentsWallet, g
         : `${has}: ask the user for some test coins`);
     }
     const call = { account: wallet.address, to: to ?? undefined, data, value, blockTag };
-    if (gas === undefined) gas = await client.estimateGas(call).catch(refuse);
+    if (limit === undefined) limit = await client.estimateGas(call).catch(refuse);
     else {
-      const err = await client.call({ ...call, gas }).then(() => null, (e) => refusalFor(e, name));
+      const err = await client.call({ ...call, gas: limit }).then(() => null, (e) => refusalFor(e, name));
       // On a local chain it may fail in the contract: an app has to show that
       // too. But the node must be able to run it. One that cannot takes it all
       // the same and drops it later, and the next ones with it.
@@ -308,8 +314,9 @@ async function send(body: IncomingRequest, about: About, wallet: AgentsWallet, g
     const signer = await account(wallet);
     let sent: { hash: Hex; nonce: number } | undefined;
     try {
-      const txHash = await sendFrom(signer, { chainId, to, data, value: value.toString(), gas: gas.toString(), ...own }, guard, {
+      const txHash = await sendFrom(signer, { chainId, to, data, value: value.toString(), gas: limit.toString(), ...own }, guard, {
         rpcUrl: url,
+        others: all.filter((u) => u !== url),
         timeout: patience(chainId).timeout,
         retries: patience(chainId).retryCount,
         signed: (hash, nonce) => { sent = { hash, nonce }; numbers.set(`${chainId} ${nonce}`, about.agent); },
@@ -320,17 +327,34 @@ async function send(body: IncomingRequest, about: About, wallet: AgentsWallet, g
       if (!sent) return refuse(err);
       // It was signed and handed over. Only the network knows what became of it.
       const { hash } = sent;
-      if (await client.getTransaction({ hash }).catch(() => null)) return { did: "sent", answer: { txHash: hash } };
+      const said = howItSaid(err);
+      if (await isKnown(hash, all, { twice: said === "closed" })) return { did: "sent", answer: { txHash: hash } };
       const refusal = refusalFor(err, name);
       // Only a clear no is one. An RPC can pass a transaction on and still
       // answer with an error of its own.
-      if (refusal.reason !== "unreachable" && /insufficient funds|intrinsic|floor|initcode|underpriced|base fee|exceeds|gas limit|type not supported/i.test(refusal.message)) throw refusal;
+      if (said !== "open") {
+        freeNumber(chainId, wallet.address, hash);
+        throw refusal;
+      }
       // A number of its own that is used up. One that kura chose can only be
       // used up by this very transaction.
       if (own.nonce !== undefined && /nonce (is )?too low/i.test(refusal.message)) throw refusal;
-      if (refusal.silent) silent.set(url, performance.now());
+      if (refusal.silent) silent.set(queue, performance.now());
       return unclear(name, hash);
     }
+  };
+  return inTurn(queue, name, async () => {
+    let first: unknown;
+    for (const url of urls) {
+      try {
+        return await through(url);
+      } catch (err) {
+        first ??= err;
+        // Nothing went out, and this address had nothing to say about it.
+        if (!(err instanceof Refusal) || err.reason !== "unreachable") throw err;
+      }
+    }
+    throw first;
   });
 }
 
@@ -350,21 +374,21 @@ async function counted(client: PublicClient, address: Address, nonce: number, mo
   return false;
 }
 
-// One transaction at a time per node. When it stops answering, those that waited
+// One transaction at a time per local node or network. When it stops answering, those that waited
 // behind that one hear it at once.
 const turns = new Map<string, Promise<unknown>>();
 const silent = new Map<string, number>();
-function inTurn<T>(url: string, network: string, act: () => Promise<T>): Promise<T> {
+function inTurn<T>(queue: string, network: string, act: () => Promise<T>): Promise<T> {
   const came = performance.now();
-  const turn = (turns.get(url) ?? Promise.resolve()).then(async () => {
-    if ((silent.get(url) ?? 0) > came) throw new Refusal("unreachable", `${network} does not answer in time`);
+  const turn = (turns.get(queue) ?? Promise.resolve()).then(async () => {
+    if ((silent.get(queue) ?? 0) > came) throw new Refusal("unreachable", `${network} does not answer in time`);
     try {
       return await act();
     } catch (err) {
-      if (err instanceof Refusal && err.silent) silent.set(url, performance.now());
+      if (err instanceof Refusal && err.silent) silent.set(queue, performance.now());
       throw err;
     }
   });
-  turns.set(url, turn.catch(() => {}));
+  turns.set(queue, turn.catch(() => {}));
   return turn;
 }

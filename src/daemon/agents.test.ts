@@ -3,7 +3,8 @@ import { existsSync, readFileSync, rmSync, writeFileSync, mkdirSync, utimesSync 
 import { join } from "node:path";
 import { parseTransaction, recoverMessageAddress, recoverTransactionAddress, recoverTypedDataAddress, stringToHex, type Hex } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
-import { ask, audit, call, chain, grant, home, keychain, settle, SITE, startDaemon, terminal, touchId, until, wallets, web, writeState } from "../testing/stand-ins.ts";
+import { counted, ask, audit, call, chain, grant, home, keychain, settle, SITE, startDaemon, terminal, touchId, until, wallets, web, writeState } from "../testing/stand-ins.ts";
+import { forgetNumbers } from "../core/signer.ts";
 import { agentsWallet, readAgentsLog, startAgents, stopAgents } from "../core/agents.ts";
 import { changeHotChains, loadHotChains, networkKind, reloadHotChains, writeHotChains } from "../core/chains.ts";
 import { upsertWallet } from "../core/config.ts";
@@ -59,7 +60,7 @@ beforeEach(async () => {
   await settle();
   web.rpc = {
     eth_getBalance: () => "0xde0b6b3a7640000",
-    eth_getTransactionCount: () => `0x${(7 + chain.sent.length).toString(16)}`,
+    eth_getTransactionCount: ([address], id) => `0x${(7 + (address.toLowerCase() === agents.toLowerCase() ? chain.sent.length : (counted.get(id!) ?? 0))).toString(16)}`,
   };
   web.asked.length = 0;
   rmSync(LOG, { force: true });
@@ -580,10 +581,17 @@ describe("what the network says", () => {
       const r = await agent(TX);
       expect(r).toMatchObject({ decision: "approve", reason: "unclear" });
       expect(r.txHash).toMatch(/^0x[0-9a-f]{64}$/);
+      // The next one waits for its number, and does not take its place.
+      const next = await agent(TX);
+      expect(next).toMatchObject({ decision: "reject", reason: "unreachable", error: expect.stringContaining("does not know the transaction before") });
+      forgetNumbers();
       words = "replacement transaction underpriced";
       expect((await agent(TX)).reason).toBe("would_fail");
+      // Refused: its number is free again, at once.
+      globalThis.fetch = real;
+      expect((await agent(TX)).decision).toBe("approve");
     } finally { globalThis.fetch = real; }
-  });
+  }, 15_000);
   test("a limit of the provider is no failure of the transaction", async () => {
     const real = globalThis.fetch;
     globalThis.fetch = (async (input: string, init?: RequestInit) => {

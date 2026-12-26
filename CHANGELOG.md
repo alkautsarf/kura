@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-26
+
+### Changed
+- Sending, gas, balances, contract reads and what a page asks through kura go to the free public addresses of each network, with a second one behind each. No key and no credit is needed for them. `kura rpc provider ankr` brings the old way back.
+- A transaction takes its number, its fees and the balance from the one address that sends it: the first that is on the right network and up to date. If that one falls silent, the same signed transaction goes to the next, and when nobody confirms it the answer names its hash.
+- Token amounts are read from the token contracts. Ankr is asked which tokens there are, and what they cost, every half hour while the TUI is looked at and after something changed.
+- The history is asked for again when the wallet changed, not every minute.
+
+### Added
+- `kura rpc` and the networks view say who answers for each network.
+- `kura rpc provider public`: never use an RPC with a key.
+
+### Fixed
+- An amount in dollars in the TUI's send form is worked out for the coin of the network too, always with a current price.
+- `kura send` takes ETH, BNB or MON for the coin of the network only where it is that.
+- Transactions that are approved at the same moment get a number each, and one that still waits keeps its own.
+- The TUI's send form says what happened when a transaction did not go out.
+- `g` in the all-chains view asks everything anew once, and not on every refresh after it.
+
 ## [0.3.0] - 2026-12-26
 
 ### Added
@@ -182,6 +201,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `encodeErc20Transfer(to, amount)` extracted to `core/decode-tx.ts`; CLI and TUI now share one ERC20 transfer encoder.
 - `DEFAULT_HOT_CAPABILITIES` constant + `mergeChains(hot)` helper added to `core/chains.ts` so CLI and TUI add flows can't drift on capability defaults.
 
+[0.4.0]: https://github.com/alkautsarf/kura/releases/tag/v0.4.0
 [0.3.0]: https://github.com/alkautsarf/kura/releases/tag/v0.3.0
 [0.2.6]: https://github.com/alkautsarf/kura/releases/tag/v0.2.6
 [0.2.5]: https://github.com/alkautsarf/kura/releases/tag/v0.2.5

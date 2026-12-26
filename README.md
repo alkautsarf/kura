@@ -102,8 +102,8 @@ network_mode = "mainnet"      # "mainnet" or "testnet" — drives TUI tab cycle
 ```
 
 API keys live in macOS Keychain (set during `kura init`):
-- `dev.rpc.ankr / rpc-url`: primary RPC + token balances, prices and history (Ankr premium URL; the key is read from it)
-- `dev.api.alchemy / api-key`: fallback RPC, prices and history
+- `dev.rpc.ankr / rpc-url`: which tokens a wallet has, their prices and the history (Ankr URL; the key is read from it). Also the second RPC where a network has only one public address
+- `dev.api.alchemy / api-key`: the same from Alchemy, when there is no Ankr key
 - `dev.api.envio / hypersync-token`: optional. A HyperSync token is asked for the history when neither of the two above has it. Free ones expire after 14 days.
 - `dev.api.tenderly / access-key` — simulation
 
@@ -111,10 +111,26 @@ The history comes from the first of these that answers: Ankr (Ethereum, Base, Ar
 
 ### RPC routing (`~/.kura/rpc.toml`)
 
-Which RPC each chain uses is decided at runtime, so changing it needs no release or restart. The daemon re-reads the file when it changes.
+Sending, gas, balances, contract reads and what a page asks through kura go to the free public addresses of each network, so none of it needs a key or credit:
+
+| Network | asked first | then |
+|---|---|---|
+| Ethereum, Sepolia | PublicNode | Ankr, with your key |
+| Base | Coinbase | PublicNode |
+| Arbitrum | Offchain Labs | PublicNode |
+| BSC | BNB Chain | PublicNode |
+| Monad, Monad Testnet | Monad Foundation | Ankr, without a key |
+
+Who answers sees your address and your IP address. `kura rpc` and the networks view (`Shift+N`) name them, and you can put your own node in their place.
+
+A transaction takes its number, its fees and the balance from the one address that sends it: the first that is on the right network and up to date. If that one falls silent, the same signed transaction goes to the next.
+
+The Ankr index is asked which tokens there are every half hour while you look and after something changed; the amounts are read from the token contracts. The history is asked for when the wallet changed.
+
+This is decided at runtime, so changing it needs no release or restart. The daemon re-reads the file when it changes.
 
 ```toml
-provider = "auto"   # auto = Ankr where it serves the chain, else Alchemy | ankr | alchemy
+provider = "auto"   # auto = as above | public = never with a key | ankr | alchemy
 
 [overrides]
 "8453" = "https://rpc.ankr.com/base/${ANKR}"        # ${ANKR} / ${ALCHEMY} expand to keychain keys
@@ -122,7 +138,7 @@ provider = "auto"   # auto = Ankr where it serves the chain, else Alchemy | ankr
 ```
 
 ```sh
-kura rpc                                  # show every chain's resolved URL (keys redacted)
+kura rpc                                  # show who answers for each chain (keys redacted)
 kura rpc provider ankr
 kura rpc set 1 https://my-node.example/abc
 kura rpc unset 1

@@ -10,6 +10,13 @@ export interface ChainCapabilities {
   contractSource: "etherscan" | "none";
 }
 
+export interface RpcRoute {
+  url: string;
+  by: string;
+  // Goes through a key with credit.
+  paid?: boolean;
+}
+
 export interface KuraChainConfig {
   id: number;
   name: string;
@@ -20,6 +27,8 @@ export interface KuraChainConfig {
   capabilities: ChainCapabilities;
   hyperSyncUrl?: string;
   alchemyNetwork?: string;
+  /** Free addresses of the network, in the order kura asks them, and who runs each. */
+  publicRpcs?: RpcRoute[];
   /** Ankr chain slug for rpc.ankr.com/<slug>/<key>. */
   ankrChain?: string;
   /** Ankr Advanced API blockchain name (token balances + prices), when supported. */

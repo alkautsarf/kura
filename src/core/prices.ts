@@ -1,4 +1,6 @@
+import { parseUnits } from "viem";
 import { getKnownChain } from "./chains.ts";
+import { LIST_TTL_MS } from "./holdings.ts";
 import { ankrAdvanced, hasAnkrAdvanced, ankrEnabled, getAlchemyKeyOrNull } from "./providers.ts";
 
 async function getKey(): Promise<string> {
@@ -23,7 +25,9 @@ interface PricesResp {
 // (prices move); misses use a longer TTL (no point asking again soon).
 const cache = new Map<string, { usd: number | null; ts: number; ttl: number }>();
 const HIT_TTL_MS = 5 * 60_000;   // 5 min, prices change but not by much
-const MISS_TTL_MS = 30 * 60_000; // 30 min, no-price tokens stay no-price
+// Those of tokens come with the list of what the wallet has (holdings.ts).
+const TOKEN_TTL_MS = LIST_TTL_MS + 5 * 60_000;
+const MISS_TTL_MS = 6 * 60 * 60_000; // no-price tokens stay no-price
 
 function cacheGet(key: string): number | null | undefined {
   const v = cache.get(key);
@@ -35,8 +39,9 @@ function cacheGet(key: string): number | null | undefined {
   return v.usd;
 }
 
-function cachePut(key: string, usd: number | null): void {
-  cache.set(key, { usd, ts: Date.now(), ttl: usd === null ? MISS_TTL_MS : HIT_TTL_MS });
+// `silent`: nobody answered, which says nothing about the token.
+function cachePut(key: string, usd: number | null, silent = false): void {
+  cache.set(key, { usd, ts: Date.now(), ttl: silent ? HIT_TTL_MS : usd === null ? MISS_TTL_MS : key.startsWith("sym:") ? HIT_TTL_MS : TOKEN_TTL_MS });
 }
 
 // Lets the balance fetcher seed prices it already received (Ankr returns
@@ -62,26 +67,33 @@ async function ankrNativePrice(symbol: string): Promise<number | null> {
   }
 }
 
+// All coins in one question, shared by everybody who asks meanwhile.
+let coins: Promise<Record<string, { usd?: number }>> | undefined;
 async function coingeckoNativePrice(symbol: string): Promise<number | null> {
   const id = COINGECKO_NATIVE[symbol.toUpperCase()];
   if (!id) return null;
-  try {
-    const resp = await fetch(`https://api.coingecko.com/api/v3/simple/price?ids=${id}&vs_currencies=usd`, { signal: AbortSignal.timeout(5_000) });
-    if (!resp.ok) return null;
-    const j = (await resp.json()) as Record<string, { usd?: number }>;
-    const n = j[id]?.usd;
-    return typeof n === "number" && n > 0 ? n : null;
-  } catch {
-    return null;
-  }
+  coins ??= fetch(`https://api.coingecko.com/api/v3/simple/price?ids=${Object.values(COINGECKO_NATIVE).join(",")}&vs_currencies=usd`, { signal: AbortSignal.timeout(5_000) })
+    .then(async (resp) => (resp.ok ? ((await resp.json()) as Record<string, { usd?: number }>) : {}))
+    .catch(() => ({}))
+    .finally(() => { setTimeout(() => { coins = undefined; }, 30_000).unref(); });
+  const n = (await coins)[id]?.usd;
+  return typeof n === "number" && n > 0 ? n : null;
 }
 
-export async function priceBySymbol(symbol: string): Promise<number | null> {
+const asking = new Map<string, Promise<number | null>>();
+export function priceBySymbol(symbol: string): Promise<number | null> {
+  const running = asking.get(symbol) ?? findPrice(symbol).finally(() => asking.delete(symbol));
+  asking.set(symbol, running);
+  return running;
+}
+
+async function findPrice(symbol: string): Promise<number | null> {
   const k = `sym:${symbol}`;
   const cached = cacheGet(k);
   if (cached !== undefined) return cached;
-  const viaProvider = (await ankrNativePrice(symbol)) ?? (await alchemyPriceBySymbol(symbol)) ?? (await coingeckoNativePrice(symbol));
-  cachePut(k, viaProvider);
+  // The free one first.
+  const viaProvider = (await coingeckoNativePrice(symbol)) ?? (await ankrNativePrice(symbol)) ?? (await alchemyPriceBySymbol(symbol));
+  cachePut(k, viaProvider, viaProvider === null);
   return viaProvider;
 }
 
@@ -97,7 +109,9 @@ async function alchemyPriceBySymbol(symbol: string): Promise<number | null> {
   }
 }
 
-export async function priceByAddress(chainId: number, address: string): Promise<number | null> {
+// `now` takes no price that was kept: for an amount that is worked out with it.
+export async function priceByAddress(chainId: number, address: string, { now = false } = {}): Promise<number | null> {
+  if (now) cache.delete(`${chainId}:${address.toLowerCase()}`);
   const map = await priceByAddressBatch(chainId, [address]);
   return map.get(address.toLowerCase()) ?? null;
 }
@@ -121,7 +135,7 @@ export async function priceByAddressBatch(chainId: number, addresses: string[]):
         cachePut(`${chainId}:${lc}`, usd);
         result.set(lc, usd);
       } catch {
-        cachePut(`${chainId}:${lc}`, null);
+        cachePut(`${chainId}:${lc}`, null, true);
         result.set(lc, null);
       }
     }));
@@ -164,7 +178,7 @@ export async function priceByAddressBatch(chainId: number, addresses: string[]):
       if (!resp.ok) {
         // Negative-cache the whole chunk so we don't re-fetch under rate-limit.
         for (const lc of chunk) {
-          cachePut(`${chainId}:${lc}`, null);
+          cachePut(`${chainId}:${lc}`, null, true);
           result.set(lc, null);
         }
         return;
@@ -185,7 +199,7 @@ export async function priceByAddressBatch(chainId: number, addresses: string[]):
       }
     } catch {
       for (const lc of chunk) {
-        cachePut(`${chainId}:${lc}`, null);
+        cachePut(`${chainId}:${lc}`, null, true);
         result.set(lc, null);
       }
     }
@@ -200,4 +214,12 @@ function extractUsd(j: PricesResp): number | null {
   if (!usd) return null;
   const n = Number(usd);
   return Number.isFinite(n) ? n : null;
+}
+
+// "$25" as an amount of a coin or token.
+export function fromDollars(text: string, price: number | null, decimals: number, symbol: string): bigint {
+  const usd = Number(text.trim().replace(/^\$/, "") || NaN);
+  if (!Number.isFinite(usd) || usd <= 0) throw new Error(`bad amount: ${text}`);
+  if (!price) throw new Error(`no price for ${symbol}, can't convert $`);
+  return parseUnits((usd / price).toFixed(decimals), decimals);
 }

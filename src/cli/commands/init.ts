@@ -244,7 +244,7 @@ async function ensureServiceKeys(): Promise<void> {
       await writePassword({ service: SVC_ALCHEMY, account: "api-key", password: v, label: "alchemy api key for kura" });
       console.log(`  ${COLOR.green}OK${COLOR.reset} Alchemy stored`);
     } else {
-      console.log(`  ${COLOR.yellow}MISSING${COLOR.reset} Alchemy (read endpoints will fail)`);
+      console.log(`  ${COLOR.yellow}MISSING${COLOR.reset} Alchemy (only a second source, kura works without it)`);
     }
   }
   // Optional, so not asked for: only for those who pay for it.

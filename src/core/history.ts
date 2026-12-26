@@ -7,7 +7,7 @@ import { fmtCompact } from "./format-amount.ts";
 import { fmtAddr } from "../cli/format.ts";
 import { getSpamContracts } from "./balance.ts";
 import { priceByAddressBatch } from "./prices.ts";
-import { getClient } from "./rpc.ts";
+import { getArchiveClient } from "./rpc.ts";
 
 // Some chains write a transfer log for the coin itself, as from this address
 // (EIP-7708).
@@ -251,6 +251,17 @@ async function enrichItems(chainId: number, items: ActivityItem[], txs: FoundTx[
 //   - native-only contract calls (no logs to fold)
 //   - txs where both sides resolve to the same delta (self-transfers etc)
 const GENERIC_KINDS = new Set(["execute", "multicall", "contract"]);
+// What was, stays: asked once.
+const balances = new Map<string, bigint>();
+async function balanceAt(chainId: number, address: Address, blockNumber: bigint): Promise<bigint> {
+  const key = `${chainId} ${address} ${blockNumber}`;
+  const known = balances.get(key);
+  if (known !== undefined) return known;
+  const found = await (await getArchiveClient(chainId)).getBalance({ address, blockNumber });
+  balances.set(key, found);
+  return found;
+}
+
 async function groupAndEnrich(chainId: number, items: ActivityItem[], me: string): Promise<ActivityItem[]> {
   // Group ERC20 log items by tx hash for fast lookup.
   const logsByTx = new Map<string, ActivityItem[]>();
@@ -360,11 +371,10 @@ async function groupAndEnrich(chainId: number, items: ActivityItem[], me: string
     let nativeIn = back.reduce((sum, b) => sum + BigInt(b.value), 0n);
     if (nativeIn === 0n && outKey && !inKey && nativeOut === 0n && isRouterVenue) {
       try {
-        const client = await getClient(chainId);
         const blockNum = BigInt(it.blockNumber);
         const [before, after] = await Promise.all([
-          client.getBalance({ address: me as Address, blockNumber: blockNum - 1n }),
-          client.getBalance({ address: me as Address, blockNumber: blockNum }),
+          balanceAt(chainId, me as Address, blockNum - 1n),
+          balanceAt(chainId, me as Address, blockNum),
         ]);
         const diff = after - before;
         // Positive diff = received ETH (gas paid is small on L2, accept the

@@ -22,6 +22,8 @@ export const PATH_AUDIT = join(KURA_HOME, "audit.jsonl");
 export const PATH_SECRET = join(KURA_HOME, "secret");
 export const PATH_TLS_CERT = join(KURA_HOME, "tls.cert.pem");
 export const PATH_TLS_KEY = join(KURA_HOME, "tls.key.pem");
+// Which tokens each wallet has, as last heard.
+export const PATH_TOKENS = join(KURA_HOME, "cache", "tokens.json");
 export const PATH_DAPPS_CACHE = join(KURA_HOME, "cache", "dapps.json");
 export const PATH_PHISHING_CACHE = join(KURA_HOME, "cache", "phishing.json");
 

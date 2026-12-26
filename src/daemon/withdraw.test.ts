@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { ask, audit, call, chain, grant, SITE, settle, simulation, terminal, touchId, until, wallets, writeState } from "../testing/stand-ins.ts";
+import { counted, ask, audit, call, chain, grant, SITE, settle, simulation, terminal, touchId, until, wallets, writeState } from "../testing/stand-ins.ts";
 import { parseTransaction, stringToHex } from "viem";
 import { decide } from "./requests.ts";
 
@@ -23,7 +23,7 @@ describe("a request nobody takes back", () => {
     const answer = await r.answer;
     expect(answer).toEqual({ decision: "approve", txHash: expect.any(String) });
     expect(chain.sent).toHaveLength(1);
-    expect(parseTransaction(chain.sent[0]!)).toMatchObject({ chainId: 8453, nonce: 7, value: 100n, to: TO });
+    expect(parseTransaction(chain.sent[0]!)).toMatchObject({ chainId: 8453, nonce: 6 + counted.get(8453)!, value: 100n, to: TO });
     expect(await r.listed()).toBe(false);
   });
 

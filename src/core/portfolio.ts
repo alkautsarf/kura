@@ -6,13 +6,13 @@ import { refreshRpcSettings } from "./providers.ts";
 import { nativeBalance, tokenBalances, getSpamContracts } from "./balance.ts";
 import { priceByAddressBatch, priceBySymbol } from "./prices.ts";
 
-export async function buildPortfolio(walletName: string, chainId: number, address: Address): Promise<Portfolio> {
+export async function buildPortfolio(walletName: string, chainId: number, address: Address, options: { fresh?: boolean } = {}): Promise<Portfolio> {
   await refreshRpcSettings({ now: !getKnownChain(chainId) });
   const chain = getKnownChain(chainId);
   if (!chain) throw new Error(`unknown chain ${chainId}`);
   const [nativeBal, tokens, spam, nativePrice] = await Promise.all([
     nativeBalance(chainId, address),
-    tokenBalances(chainId, address).catch(() => [] as PortfolioToken[]),
+    tokenBalances(chainId, address, options).catch(() => [] as PortfolioToken[]),
     getSpamContracts(chainId),
     priceBySymbol(chain.symbol),
   ]);
@@ -78,12 +78,12 @@ export interface AllChainsPortfolio {
   errors: AllChainsPortfolioError[];
 }
 
-export async function buildPortfolioAll(walletName: string, address: Address): Promise<AllChainsPortfolio> {
+export async function buildPortfolioAll(walletName: string, address: Address, options: { fresh?: boolean } = {}): Promise<AllChainsPortfolio> {
   await refreshRpcSettings();
   const chains = mergeChains(listHotChains()).filter((c) => !isLocalChain(c.id));
 
   const settled = await Promise.allSettled(
-    chains.map((c) => buildPortfolio(walletName, c.id, address)),
+    chains.map((c) => buildPortfolio(walletName, c.id, address, options)),
   );
 
   const okMainnet: Portfolio[] = [];

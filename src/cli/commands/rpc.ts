@@ -4,14 +4,15 @@ import {
   RPC_PROVIDERS,
   readRpcSettings,
   writeRpcSettings,
-  resolveChainRpcUrl,
+  chainRoutes,
   redactUrl,
+  ankrEnabled,
   type RpcProvider,
 } from "../../core/providers.ts";
 import { PATH_RPC } from "../../core/paths.ts";
 
-const USAGE = `kura rpc                          show provider + the URL each chain resolves to
-kura rpc provider <auto|ankr|alchemy>
+const USAGE = `kura rpc                          show who answers for each chain
+kura rpc provider <auto|public|ankr|alchemy>
 kura rpc set <chainId> <url|keychain:service[:account]>   (placeholders: \${ANKR} \${ALCHEMY})
 kura rpc unset <chainId>
 
@@ -28,13 +29,15 @@ export async function run(args: { _: string[] }): Promise<void> {
     for (const c of chains) {
       let url: string;
       try {
-        url = redactUrl(await resolveChainRpcUrl(c));
+        url = (await chainRoutes(c)).map((r) => `${r.by} ${COLOR.dim}${redactUrl(r.url)}${COLOR.reset}`).join(", then ");
       } catch (e) {
         url = `${COLOR.red}error: ${(e as Error).message}${COLOR.reset}`;
       }
       const tag = s.overrides[String(c.id)] ? ` ${COLOR.dim}(override)${COLOR.reset}` : "";
       console.log(`  ${String(c.id).padEnd(9)} ${c.name.padEnd(14)} ${url}${tag}`);
     }
+    console.log(`\nWho answers sees your address and where you are on the internet. Change one: kura rpc set <chainId> <url>`);
+    if (await ankrEnabled()) console.log(`${COLOR.dim}Which tokens there are, their prices and the history: Ankr, asked seldom.${COLOR.reset}`);
     return;
   }
 

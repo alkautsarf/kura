@@ -2,8 +2,9 @@ import { COLOR } from "../format.ts";
 import { post } from "../client.ts";
 import { resolve as resolveName } from "../../core/resolve.ts";
 import { getConfig, getWallet } from "../../core/config.ts";
-import { priceBySymbol, priceByAddress } from "../../core/prices.ts";
+import { fromDollars, priceBySymbol, priceByAddress } from "../../core/prices.ts";
 import { tokenBalances } from "../../core/balance.ts";
+import { getKnownChain } from "../../core/chains.ts";
 import { parseUnits } from "viem";
 import { encodeErc20Transfer } from "../../core/decode-tx.ts";
 import type { Address } from "../../core/types.ts";
@@ -28,7 +29,12 @@ export async function run(positional: string[], args: { chain?: string | number;
     process.exit(1);
   }
 
-  const isNative = tokenSym!.toUpperCase() === "ETH" || tokenSym!.toUpperCase() === "BNB" || tokenSym!.toUpperCase() === "MON";
+  const chain = getKnownChain(chainId);
+  if (!chain) {
+    console.error(`unknown chain ${chainId}`);
+    process.exit(1);
+  }
+  const isNative = tokenSym!.toUpperCase() === chain.symbol.toUpperCase();
   let tokenAddr: Address | "native" = "native";
   let decimals = 18;
   if (!isNative) {
@@ -44,15 +50,10 @@ export async function run(positional: string[], args: { chain?: string | number;
 
   let amount: bigint;
   if (rawAmount!.startsWith("$")) {
-    const usd = Number(rawAmount!.slice(1));
     const price = isNative
       ? await priceBySymbol(tokenSym!.toUpperCase())
-      : await priceByAddress(chainId, tokenAddr as string);
-    if (!price) {
-      console.error(`no price for ${tokenSym}, can't convert $`);
-      process.exit(1);
-    }
-    amount = parseUnits((usd / price).toFixed(decimals), decimals);
+      : await priceByAddress(chainId, tokenAddr as string, { now: true });
+    amount = fromDollars(rawAmount!, price, decimals, tokenSym!);
   } else {
     amount = parseUnits(rawAmount!, decimals);
   }

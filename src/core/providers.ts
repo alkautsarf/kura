@@ -5,12 +5,12 @@ import { getKnownChain, reloadHotChains, ALCHEMY_PLACEHOLDER } from "./chains.ts
 import { ensureKuraHome } from "./config.ts";
 import { leaveOut } from "./error-words.ts";
 import { PATH_CHAINS, PATH_RPC } from "./paths.ts";
-import type { KuraChainConfig } from "./types.ts";
+import type { KuraChainConfig, RpcRoute } from "./types.ts";
 
 // ---------------------------------------------------------------------------
 // RPC routing, read at runtime from ~/.kura/rpc.toml:
 //
-//   provider = "auto"          # auto (Ankr, then Alchemy) | ankr | alchemy
+//   provider = "auto"          # auto (free public addresses, Ankr behind a lone one) | public | ankr | alchemy
 //   [overrides]
 //   "1" = "https://example-node/${ANKR}"          # placeholders: ${ANKR} ${ALCHEMY}
 //   "8453" = "keychain:dev.rpc.quicknode:rpc-url" # whole URL stored in the keychain
@@ -19,8 +19,8 @@ import type { KuraChainConfig } from "./types.ts";
 // hand edit) takes effect on the running daemon's next request.
 // ---------------------------------------------------------------------------
 
-export type RpcProvider = "auto" | "ankr" | "alchemy";
-export const RPC_PROVIDERS: RpcProvider[] = ["auto", "ankr", "alchemy"];
+export type RpcProvider = "auto" | "public" | "ankr" | "alchemy";
+export const RPC_PROVIDERS: RpcProvider[] = ["auto", "public", "ankr", "alchemy"];
 
 export interface RpcSettings {
   provider: RpcProvider;
@@ -170,41 +170,71 @@ async function expandOverride(chainId: number, value: string): Promise<string> {
 }
 
 /**
- * The RPC URL for a chain, in priority order: a per-chain override, then the
- * selected provider (auto = Ankr when it serves the chain, else Alchemy), then
- * the chain's own rpcUrl (hot chains from chains.toml carry plain URLs).
+ * Who is asked about a chain, first to last: a per-chain override alone, else
+ * what the provider setting says. auto = the network's free public addresses,
+ * and where there is only one of them the Ankr key behind it. A chain without
+ * public addresses has the one from chains.toml.
  */
+export async function chainRoutes(chain: KuraChainConfig): Promise<RpcRoute[]> {
+  const routes = await routesOf(chain);
+  for (const { url } of routes) leaveOut(url);
+  return routes;
+}
+
+/** The first of them, for display and for callers that need just one. */
 export async function resolveChainRpcUrl(chain: KuraChainConfig): Promise<string> {
-  const url = await chainRpcUrl(chain);
+  return (await chainRoutes(chain))[0]!.url;
+}
+
+const WHO: [string, string][] = [["ankr.com", "Ankr"], ["alchemy.com", "Alchemy"], ["publicnode.com", "PublicNode"]];
+function whoRuns(url: string): string {
+  const host = new URL(url).hostname;
+  return WHO.find(([domain]) => host === domain || host.endsWith(`.${domain}`))?.[1] ?? host;
+}
+
+// The way through the Ankr key, for what the public addresses do not have.
+export async function ankrUrl(chainId: number): Promise<string | null> {
+  const chain = getKnownChain(chainId);
+  if (!chain?.ankrChain || !(await ankrEnabled()) || getRpcSettings().provider === "public") return null;
+  const url = `https://rpc.ankr.com/${chain.ankrChain}/${await getAnkrKey()}`;
   leaveOut(url);
   return url;
 }
 
-async function chainRpcUrl(chain: KuraChainConfig): Promise<string> {
+async function routesOf(chain: KuraChainConfig): Promise<RpcRoute[]> {
   await refreshRpcSettings();
-  const s = getRpcSettings();
-  const override = s.overrides[String(chain.id)];
-  if (override) return expandOverride(chain.id, override);
-  if (s.provider !== "alchemy" && chain.ankrChain) {
-    const k = await getAnkrKey();
-    if (k) return `https://rpc.ankr.com/${chain.ankrChain}/${k}`;
+  const { provider, overrides } = getRpcSettings();
+  const override = overrides[String(chain.id)];
+  const only = (url: string): RpcRoute[] => [{ url, by: whoRuns(url) }];
+  if (override) return only(await expandOverride(chain.id, override));
+  const ankr = async (): Promise<RpcRoute[]> => {
+    const k = chain.ankrChain && (await getAnkrKey());
+    return k ? only(`https://rpc.ankr.com/${chain.ankrChain}/${k}`) : [];
+  };
+  const open = chain.publicRpcs ?? [];
+  if (provider === "public" && open.length) return open;
+  if (provider === "auto" && open.length) return open.length > 1 ? open : [...open, ...(await ankr()).map((r) => ({ ...r, paid: true }))];
+  if (provider === "ankr" && chain.ankrChain) {
+    const found = await ankr();
+    if (!found.length) throw new Error(`provider is ankr but no Ankr key in keychain (dev.rpc.ankr)`);
+    return found;
   }
-  if (s.provider === "ankr" && chain.ankrChain) {
-    throw new Error(`provider is ankr but no Ankr key in keychain (dev.rpc.ankr)`);
-  }
-  if (!chain.rpcUrl.includes(ALCHEMY_PLACEHOLDER)) return chain.rpcUrl;
+  if (!chain.rpcUrl.includes(ALCHEMY_PLACEHOLDER)) return only(chain.rpcUrl);
   const alchemy = await getAlchemyKeyOrNull();
-  if (!alchemy) throw new Error(`no RPC for ${chain.name}: no Ankr route and no Alchemy key in keychain (dev.api.alchemy)`);
-  return chain.rpcUrl.replace(ALCHEMY_PLACEHOLDER, alchemy);
+  if (!alchemy) throw new Error(`no RPC for ${chain.name}: no Alchemy key in keychain (dev.api.alchemy)`);
+  return only(chain.rpcUrl.replace(ALCHEMY_PLACEHOLDER, alchemy));
 }
 
 /** Redacts API keys in a URL for display. */
 export function redactUrl(url: string): string {
-  return url.replace(/([A-Za-z0-9_-]{20,})/g, (m) => `${m.slice(0, 4)}…${m.slice(-2)}`);
+  const open = url.replace(/^(https?:\/\/)[^/?#]*@/i, "$1…@");
+  const [, host = "", rest = ""] = /^(https?:\/\/[^/?#]*)?(.*)$/i.exec(open) ?? [];
+  return host + rest.replace(/([A-Za-z0-9_-]{20,})/g, (m) => `${m.slice(0, 4)}…${m.slice(-2)}`);
 }
 
 // ---------------------------------------------------------------------------
-// Ankr Advanced API (token balances + prices). Skipped when provider=alchemy.
+// Ankr Advanced API (which tokens there are, prices, history). Skipped when
+// provider = alchemy.
 // ---------------------------------------------------------------------------
 
 export async function ankrAdvanced<T>(method: string, params: Record<string, unknown>, timeoutMs = 8_000): Promise<T> {

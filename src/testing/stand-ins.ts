@@ -191,12 +191,15 @@ export const empty = new Set<number>();
 const string = (value: string) => encodeAbiParameters([{ type: "string" }], [value]);
 const uint = (value: bigint) => encodeAbiParameters([{ type: "uint256" }], [value]);
 
+// Transactions each chain has taken since the start.
+export const counted = new Map<number, number>();
+
 async function rpc(chainId: number, method: string, params: any[]): Promise<unknown> {
   chain.calls.push(`${chainId} ${method}`);
   if (web.rpc[method]) return web.rpc[method](params, chainId);
   switch (method) {
     case "eth_chainId": return `0x${chainId.toString(16)}`;
-    case "eth_getTransactionCount": await chain.nonce.pass(); return "0x7";
+    case "eth_getTransactionCount": await chain.nonce.pass(); return `0x${(7 + (counted.get(chainId) ?? 0)).toString(16)}`;
     case "eth_estimateGas": return "0x5208";
     case "eth_maxPriorityFeePerGas": return "0x1";
     case "eth_gasPrice": return "0x10";
@@ -211,11 +214,29 @@ async function rpc(chainId: number, method: string, params: any[]): Promise<unkn
     case "eth_getCode": return empty.has(chainId) || plain.has(params[0].toLowerCase()) ? "0x" : "0x60";
     case "eth_sendRawTransaction": {
       chain.sent.push(params[0]);
+      counted.set(chainId, (counted.get(chainId) ?? 0) + 1);
       await chain.send.pass();
       return keccak256(params[0]);
     }
   }
   return undefined;
+}
+
+// Lets a host be an address of a chain. `instead` answers in its place, by
+// method; what it throws the host says as an error, and "down" means no answer.
+export function serves(host: string, chainId: number, instead: Record<string, (params: any[]) => unknown> = {}): string[] {
+  const calls: string[] = [];
+  web.hosts[host] = async ({ id, method, params }: { id: number; method: string; params: any[] }) => {
+    calls.push(method);
+    try {
+      const result = instead[method] ? await instead[method](params) : await rpc(chainId, method, params);
+      return result === undefined ? { jsonrpc: "2.0", id, error: { code: -32601, message: `no stand-in for ${method}` } } : { jsonrpc: "2.0", id, result };
+    } catch (err) {
+      if ((err as Error).message === "down") return new Response("", { status: 503 });
+      return { jsonrpc: "2.0", id, error: { code: (err as { code?: number }).code ?? -32000, message: (err as Error).message } };
+    }
+  };
+  return calls;
 }
 
 // The data providers: which keys there are, and what a host answers. None by
@@ -259,7 +280,7 @@ globalThis.fetch = (async (input: Request | string | URL, init?: RequestInit) =>
     return Response.json({ result: { [address]: { is_honeypot: flagged.has(address) ? "1" : "0", is_open_source: "1" } } });
   }
   if (web.hosts[url.hostname]) {
-    const answer = web.hosts[url.hostname]!(init?.body ? JSON.parse(String(init.body)) : undefined, url);
+    const answer = await web.hosts[url.hostname]!(init?.body ? JSON.parse(String(init.body)) : undefined, url);
     return answer instanceof Response ? answer : Response.json(answer);
   }
   throw new Error(`no stand-in for ${url.hostname}`);
@@ -357,6 +378,7 @@ export async function settle(): Promise<void> {
   chain.sent.length = 0;
   chain.calls.length = 0;
   web.rpc = {};
+  (await import("../core/signer.ts")).forgetNumbers();
   simulation.from.length = 0;
   simulation.reason = undefined;
   simulation.swap = undefined;

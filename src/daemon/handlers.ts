@@ -12,11 +12,12 @@ import {
 import { loadAllChains, getKnownChain, isLocalChain, networkKind, reloadHotChains } from "../core/chains.ts";
 import { agentName, isAgentsAddress } from "../core/agents.ts";
 import { claim, decide, enqueue, enrich, get, list as listPending, reset as resetPending, withdraw, type Decision } from "./requests.ts";
-import { clearProviderKeys } from "../core/providers.ts";
+import { clearProviderKeys, hasAnkrAdvanced } from "../core/providers.ts";
 import { recentEvents, sseStream, subscribe } from "./events.ts";
 import { readAudit, logAudit } from "../core/audit-log.ts";
 import { fmtAddr } from "../cli/format.ts";
 import { buildPortfolio, buildPortfolioAll } from "../core/portfolio.ts";
+import { lastChange } from "../core/holdings.ts";
 import { fetchActivity, type History } from "../core/history.ts";
 import { forgetRefusals, MOST_ROWS } from "../core/history-sources.ts";
 import { decodeCalldata } from "../core/decode.ts";
@@ -712,6 +713,8 @@ export const handleBalance: JsonHandler = async (_req, url) => {
 // [g] refresh in the TUI sends ?fresh=1 to bypass.
 const TTL_MS = 15_000;
 const QUIET_TTL_MS = 60_000;
+const HISTORY_TTL_MS = 60 * 60_000;
+const LATE_MS = 30 * 60_000;
 let lastApproval = 0;
 interface PortfolioCacheEntry { data: unknown; ts: number; }
 const portfolioCache = new Map<string, PortfolioCacheEntry>();
@@ -741,7 +744,7 @@ export const handlePortfolio: JsonHandler = async (_req, url) => {
     const cached = portfolioCache.get(key);
     if (cached && Date.now() - cached.ts < TTL_MS) return json(cached.data);
   }
-  const portfolio = await buildPortfolio(wallet, chainId, address);
+  const portfolio = await buildPortfolio(wallet, chainId, address, { fresh });
   portfolioCache.set(key, { data: portfolio, ts: Date.now() });
   return json(portfolio);
 };
@@ -757,7 +760,7 @@ export const handlePortfolioAll: JsonHandler = async (_req, url) => {
     const cached = portfolioAllCache.get(key);
     if (cached && Date.now() - cached.ts < TTL_MS) return json(cached.data);
   }
-  const aggregate = await buildPortfolioAll(wallet, address);
+  const aggregate = await buildPortfolioAll(wallet, address, { fresh });
   portfolioAllCache.set(key, { data: aggregate, ts: Date.now() });
   return json(aggregate);
 };
@@ -778,10 +781,22 @@ export const handleHistory: JsonHandler = async (_req, url) => {
   const key = `${chainId}:${address.toLowerCase()}:${limit}`;
   const cached = activityCache.get(key);
   // Each look costs the provider two calls. Right after a yes something new is
-  // on its way, else once a minute is enough.
-  const soon = Date.now() - lastApproval < 2 * QUIET_TTL_MS || (cached?.data as History | undefined)?.note;
-  if (!fresh && cached && Date.now() - cached.ts < (soon ? TTL_MS : QUIET_TTL_MS)) return json(cached.data);
-  const data = { ...(await fetchActivity({ chainId, address, limit })), symbol: getKnownChain(chainId)?.symbol };
+  // on its way, else it is asked when the wallet itself has changed.
+  if (!fresh && cached) {
+    const age = Date.now() - cached.ts;
+    const soon = Date.now() - lastApproval < 2 * QUIET_TTL_MS || (cached.data as History).note;
+    if (age < (soon ? TTL_MS : QUIET_TTL_MS)) return json(cached.data);
+    // Without a list of tokens a look does not see the ones that come in.
+    if (!soon && age < HISTORY_TTL_MS && (await hasAnkrAdvanced(chainId))) {
+      const changed = await lastChange(chainId, address).catch(() => null);
+      // The index can be some minutes behind the chain: for half an hour it is
+      // asked again, less and less often. When nobody can say, not at all.
+      if (changed === null || cached.ts > changed + LATE_MS || age < (Date.now() - changed) / 4) return json(cached.data);
+    }
+  }
+  // How the wallet is now, to see later that it changed.
+  const [found] = await Promise.all([fetchActivity({ chainId, address, limit }), lastChange(chainId, address).catch(() => 0)]);
+  const data = { ...found, symbol: getKnownChain(chainId)?.symbol };
   activityCache.set(key, { data, ts: Date.now() });
   return json(data);
 };

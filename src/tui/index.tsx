@@ -16,6 +16,8 @@ import type { Address, ActivityItem, KuraChainConfig, NetworkMode, Portfolio, Wa
 import type { AllChainsPortfolio } from "../core/portfolio.ts";
 import { getKnownChain, reloadHotChains, validateRpc, changeHotChains, listHotChains, getBundledChain, mergeChains, DEFAULT_HOT_CAPABILITIES } from "../core/chains.ts";
 import { resolve as resolveName } from "../core/resolve.ts";
+import { chainRoutes } from "../core/providers.ts";
+import { fromDollars, priceByAddress, priceBySymbol } from "../core/prices.ts";
 import { encodeErc20Transfer } from "../core/decode-tx.ts";
 import { attachRestoreHandlers, disableTerminalNotifications, quit, setActiveRenderer } from "../core/terminal.ts";
 import {
@@ -437,7 +439,13 @@ function App(props: AppProps) {
   let portfolioCtrl: AbortController | null = null;
   let historyCtrl: AbortController | null = null;
   // [g]: the next history comes from its source, not from the daemon's memory.
-  let askAnew = false;
+  // Set by [g], each for one question.
+  const askAnew = { portfolio: false, history: false, all: false };
+  const anew = (what: keyof typeof askAnew) => {
+    const fresh = askAnew[what] ? "&fresh=1" : "";
+    askAnew[what] = false;
+    return fresh;
+  };
   let allPortfolioCtrl: AbortController | null = null;
   // When the numbers on screen are from. Said once they are no longer fresh.
   const [clock, setClock] = createSignal(Date.now());
@@ -455,7 +463,7 @@ function App(props: AppProps) {
       const before = value?.chainId === cid && value.address.toLowerCase() === addr.toLowerCase() ? value : null;
       if (!before) setHomeAt(0);
       try {
-        const got = await getSignal<Portfolio>(`/portfolio?chain=${cid}&address=${addr}`, portfolioCtrl.signal);
+        const got = await getSignal<Portfolio>(`/portfolio?chain=${cid}&address=${addr}${anew("portfolio")}`, portfolioCtrl.signal);
         setHomeAt(Date.now());
         return got;
       } catch {
@@ -464,18 +472,17 @@ function App(props: AppProps) {
     },
   );
   // Cross-chain aggregate. Gated on view === "all-chains" so the daemon fan-out
-  // (5-10s cold) doesn't fire when the user is on home. The fresh signal lets
-  // [g] inside the view bypass the daemon's 15s cache.
-  const [allPortfolioFresh, setAllPortfolioFresh] = createSignal(0);
-  const [allPortfolio] = createResource<AllChainsPortfolio | null, readonly [number, Address, string, number]>(
-    () => (view() === "all-chains" ? [tick(), wallet().address, wallet().name, allPortfolioFresh()] as const : null),
-    async ([_t, addr, name, freshTick], { value }) => {
+  // (5-10s cold) doesn't fire when the user is on home. [g] inside the view
+  // bypasses the daemon's 15s cache once.
+  const [allPortfolio] = createResource<AllChainsPortfolio | null, readonly [number, Address, string]>(
+    () => (view() === "all-chains" ? [tick(), wallet().address, wallet().name] as const : null),
+    async ([_t, addr, name], { value }) => {
       const before = value?.address.toLowerCase() === addr.toLowerCase() ? value : null;
       if (!before) setAllAt(0);
       allPortfolioCtrl?.abort();
       allPortfolioCtrl = new AbortController();
       try {
-        const qs = `address=${addr}&wallet=${encodeURIComponent(name)}${freshTick > 0 ? "&fresh=1" : ""}`;
+        const qs = `address=${addr}&wallet=${encodeURIComponent(name)}${anew("all")}`;
         const got = await getSignal<AllChainsPortfolio>(`/portfolio/all?${qs}`, allPortfolioCtrl.signal);
         setAllAt(Date.now());
         return got;
@@ -489,10 +496,8 @@ function App(props: AppProps) {
     async ([cid, _t, addr]) => {
       historyCtrl?.abort();
       historyCtrl = new AbortController();
-      const fresh = askAnew ? "&fresh=1" : "";
-      askAnew = false;
       try {
-        return await getSignal<History>(`/history?chain=${cid}&address=${addr}&limit=50${fresh}`, historyCtrl.signal);
+        return await getSignal<History>(`/history?chain=${cid}&address=${addr}&limit=50${anew("history")}`, historyCtrl.signal);
       } catch {
         return { items: [], note: "The history could not be loaded." } as History;
       }
@@ -597,7 +602,7 @@ function App(props: AppProps) {
       else if (key.name === "c") setView("connections");
       else if (key.name === "w") setView("wallets");
       else if (key.name === "e") setView("watch");
-      else if (key.name === "g") { askAnew = true; setTick((t) => t + 1); }
+      else if (key.name === "g") { askAnew.portfolio = askAnew.history = true; setTick((t) => t + 1); }
       else if (key.name === "u") setShowUnverified((v) => !v);
       else if (key.name === "n" && key.shift) setView("chains");
       else if (key.name === "a" && key.shift) setView("all-chains");
@@ -755,7 +760,7 @@ function App(props: AppProps) {
         <AllChainsView
           data={allPortfolio()}
           loading={allPortfolio.loading}
-          onRefresh={() => setAllPortfolioFresh((n) => n + 1)}
+          onRefresh={() => { askAnew.all = true; setTick((t) => t + 1); }}
           onClose={() => setView("home")}
         />
       </Show>
@@ -1025,7 +1030,7 @@ function SendModal(props: {
       let target: Address = dest;
       const rawAmount = amount().trim();
       if (isNative) {
-        value = parseUnits(rawAmount.replace(/^\$/, ""), 18).toString();
+        value = (rawAmount.startsWith("$") ? fromDollars(rawAmount, await priceBySymbol(symbol), 18, symbol) : parseUnits(rawAmount, 18)).toString();
       } else {
         const tokens = props.portfolio?.tokens ?? [];
         const tok = tokens.find(
@@ -1040,20 +1045,7 @@ function SendModal(props: {
         const dec = tok.decimals;
         let amt: bigint;
         if (rawAmount.startsWith("$")) {
-          const usd = Number(rawAmount.slice(1));
-          if (!Number.isFinite(usd) || usd <= 0) {
-            setStatus("bad $ amount");
-            setBusy(false);
-            return;
-          }
-          const balDec = Number(formatUnits(BigInt(tok.balance), dec));
-          const unitPrice = balDec > 0 && tok.usd ? tok.usd / balDec : null;
-          if (!unitPrice) {
-            setStatus(`no price for ${symbol}, can't convert $`);
-            setBusy(false);
-            return;
-          }
-          amt = parseUnits((usd / unitPrice).toFixed(dec), dec);
+          amt = fromDollars(rawAmount, await priceByAddress(props.chainId, tokenAddr, { now: true }), dec, symbol);
         } else {
           try {
             amt = parseUnits(rawAmount, dec);
@@ -1074,11 +1066,11 @@ function SendModal(props: {
         source: "tui:send",
         payload: { walletName: props.wallet.name, from: props.wallet.address, to: target, data: dataField, value },
       });
-      if (result.decision === "approve") {
-        setStatus(`approved ${result.txHash ?? ""}`);
-      } else {
-        setStatus(`${result.decision} ${result.error ?? ""}`);
-      }
+      // Without a hash nothing is known to have gone out: what is said stays on
+      // the screen until he has read it.
+      if (result.txHash) setStatus(`sent ${result.txHash}`);
+      else if (result.decision === "approve") throw new Error(result.error ?? "no answer");
+      else setStatus(`${result.decision} ${result.error ?? ""}`);
       setTimeout(() => props.onDone(), 2000);
     } catch (err) {
       setStatus(`error: ${(err as Error).message}`);
@@ -2136,10 +2128,13 @@ function ChainView(props: {
     }, 150));
   }
 
+  const [answers, setAnswers] = createSignal(new Map<number, string>());
   async function reload(): Promise<KuraChainConfig[]> {
     const hot = await reloadHotChains();
     const all = mergeChains(hot);
     setRows(all.sort((a, b) => a.id - b.id));
+    void Promise.all(all.map(async (c) => [c.id, await chainRoutes(c).then((r) => r.map((x) => x.by).join(", then "), () => "nobody: see kura rpc")] as const))
+      .then((asked) => setAnswers(new Map(asked)));
     setHotIds(new Set(hot.map((c) => c.id)));
     return all;
   }
@@ -2334,13 +2329,14 @@ function ChainView(props: {
               const tnet = c.testnet ? " · testnet" : "";
               return (
                 <text fg={idx() === selected() ? "#3ddc84" : undefined}>
-                  {`  ${idx() === selected() ? ">" : " "} ${c.id === props.currentChainId ? "*" : " "} ${String(c.id).padEnd(6)} ${c.name.padEnd(20)} ${c.symbol.padEnd(5)} ${hotIds().has(c.id) ? "hot" : "bundled"}${tnet}`}
+                  {`  ${idx() === selected() ? ">" : " "} ${c.id === props.currentChainId ? "*" : " "} ${String(c.id).padEnd(6)} ${c.name.padEnd(20)} ${c.symbol.padEnd(5)} ${hotIds().has(c.id) ? "hot    " : "bundled"}  ${answers().get(c.id) ?? ""}${tnet}`}
                 </text>
               );
             }}
           </For>
         </Show>
-        <text fg="#888" marginTop={1}>{`  j/k move  enter select  a add  d remove (hot only)  esc back`}</text>
+        <text fg="#888" marginTop={1}>{`  the names are who answers and sees your address. change one: kura rpc set <id> <url>`}</text>
+        <text fg="#888">{`  j/k move  enter select  a add  d remove (hot only)  esc back`}</text>
       </Show>
       <Show when={view() === "add-id"}>
         <box marginTop={1} flexDirection="column">
