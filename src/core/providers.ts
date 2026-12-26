@@ -3,6 +3,7 @@ import { readFile, writeFile, rename } from "node:fs/promises";
 import { readAlchemyKey, readAnkrKey, readPassword } from "./keychain.ts";
 import { getKnownChain, ALCHEMY_PLACEHOLDER } from "./chains.ts";
 import { ensureKuraHome } from "./config.ts";
+import { leaveOut } from "./error-words.ts";
 import { PATH_RPC } from "./paths.ts";
 import type { KuraChainConfig } from "./types.ts";
 
@@ -144,7 +145,7 @@ async function expandOverride(chainId: number, value: string): Promise<string> {
     const [, service, account = "rpc-url"] = url.split(":");
     if (!service) fail("empty keychain service");
     const stored = await readPassword(service!, account).catch(() => null);
-    if (!stored) fail(`keychain item ${service}/${account} not readable`);
+    if (!stored) fail("its keychain item is not readable");
     url = stored!.trim();
   }
   if (url.includes(ANKR_PLACEHOLDER)) {
@@ -167,6 +168,12 @@ async function expandOverride(chainId: number, value: string): Promise<string> {
  * the chain's own rpcUrl (hot chains from chains.toml carry plain URLs).
  */
 export async function resolveChainRpcUrl(chain: KuraChainConfig): Promise<string> {
+  const url = await chainRpcUrl(chain);
+  leaveOut(url);
+  return url;
+}
+
+async function chainRpcUrl(chain: KuraChainConfig): Promise<string> {
   await refreshRpcSettings();
   const s = getRpcSettings();
   const override = s.overrides[String(chain.id)];

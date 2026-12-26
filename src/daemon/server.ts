@@ -4,6 +4,7 @@ import { ensureKuraHome } from "../core/config.ts";
 import { getOrCreateSecret } from "../core/secret.ts";
 import { logAudit } from "../core/audit-log.ts";
 import { ensureTls } from "../core/tls.ts";
+import { errorWords } from "../core/error-words.ts";
 import { checkAuth } from "./auth.ts";
 import {
   handleHealth,
@@ -164,7 +165,7 @@ export async function start(): Promise<DaemonHandle> {
       try {
         return withCors(await route.handler(req, url));
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
+        const msg = errorWords(err);
         return withCors(new Response(JSON.stringify({ error: msg }), {
           status: 500,
           headers: { "Content-Type": "application/json" },

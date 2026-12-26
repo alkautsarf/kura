@@ -1,6 +1,7 @@
 import { formatUnits } from "viem";
 import type { Address, Portfolio, PortfolioToken } from "./types.ts";
 import { getKnownChain, isTestnet, listHotChains, mergeChains } from "./chains.ts";
+import { errorWords } from "./error-words.ts";
 import { nativeBalance, tokenBalances, getSpamContracts } from "./balance.ts";
 import { priceByAddressBatch, priceBySymbol } from "./prices.ts";
 
@@ -106,7 +107,7 @@ export async function buildPortfolioAll(walletName: string, address: Address): P
         okMainnet.push(p);
       }
     } else {
-      const reason = res.reason instanceof Error ? res.reason.message : String(res.reason);
+      const reason = errorWords(res.reason);
       errors.push({ chainId: chain.id, name: chain.name, error: reason });
     }
   });

@@ -24,6 +24,7 @@ import { simulate } from "../core/sim.ts";
 import { fmtCompact } from "../core/format-amount.ts";
 import { resolve as resolveName } from "../core/resolve.ts";
 import { tokenSecurity, addressSecurity } from "../core/goplus.ts";
+import { errorWords } from "../core/error-words.ts";
 import { getClient } from "../core/rpc.ts";
 import { assess } from "../core/risk/index.ts";
 import { signAndSend, signPersonalMessage, signTypedDataV4, type SignGuard } from "../core/signer.ts";
@@ -465,7 +466,7 @@ async function fulfil(
       }, guard);
       return json({ ...result, txHash });
     } catch (err) {
-      const msg = (err as Error).message;
+      const msg = errorWords(err);
       console.error(`[daemon] sign failed: ${msg}`);
       return json({ decision: "approve" as const, error: msg });
     }
@@ -514,7 +515,7 @@ async function fulfil(
       const { signature } = await signPersonalMessage(walletName, message, guard);
       return json({ ...result, signature });
     } catch (err) {
-      const msg = (err as Error).message;
+      const msg = errorWords(err);
       console.error(`[daemon] sign message failed: ${msg}`);
       return json({ decision: "approve" as const, error: msg });
     }
@@ -527,7 +528,7 @@ async function fulfil(
       const { signature } = await signTypedDataV4(walletName, jsonStr, body.chainId, guard);
       return json({ ...result, signature });
     } catch (err) {
-      const msg = (err as Error).message;
+      const msg = errorWords(err);
       console.error(`[daemon] sign typed-data failed: ${msg}`);
       return json({ decision: "approve" as const, error: msg });
     }
@@ -893,8 +894,7 @@ export const handleRpcProxy: JsonHandler = async (req, url) => {
     const result = await client.request({ method, params: body.params } as never);
     return json({ result });
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    return json({ error: { code: -32603, message: msg } });
+    return json({ error: { code: -32603, message: errorWords(err) } });
   }
 };
 

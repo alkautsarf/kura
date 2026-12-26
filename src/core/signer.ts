@@ -54,7 +54,7 @@ export async function signAndSend(input: SignSendInput, guard: SignGuard): Promi
   const action = input.description ?? fmtValueFor(`Send`, input.value, chain.symbol);
   const reason = `${action} (${chain.name}, ${input.walletName})`;
   const key = await readWalletKey(input.walletName, reason, guard.signal);
-  if (!key) throw new Error(`wallet ${input.walletName} not in keychain`);
+  if (!key) throw new Error("the key of this wallet is not in the keychain");
   const normalized = (key.startsWith("0x") ? key : "0x" + key) as Hex;
   const account = privateKeyToAccount(normalized);
   const url = await resolveChainRpcUrl(chain);
@@ -95,7 +95,7 @@ export async function signAndSend(input: SignSendInput, guard: SignGuard): Promi
 
 export async function signPersonalMessage(walletName: string, message: string, guard: SignGuard): Promise<{ signature: Hex }> {
   const key = await readWalletKey(walletName, `Sign message (${walletName})`, guard.signal);
-  if (!key) throw new Error(`wallet ${walletName} not in keychain`);
+  if (!key) throw new Error("the key of this wallet is not in the keychain");
   const normalized = (key.startsWith("0x") ? key : "0x" + key) as Hex;
   const account = privateKeyToAccount(normalized);
   await claimOrThrow(guard);
@@ -117,7 +117,7 @@ export async function signTypedDataV4(walletName: string, json: string, requestC
   const ctx = chain ? `(${chain.name}, ${walletName})` : `(${walletName})`;
   const reason = `${action} ${ctx}`;
   const key = await readWalletKey(walletName, reason, guard.signal);
-  if (!key) throw new Error(`wallet ${walletName} not in keychain`);
+  if (!key) throw new Error("the key of this wallet is not in the keychain");
   const normalized = (key.startsWith("0x") ? key : "0x" + key) as Hex;
   const account = privateKeyToAccount(normalized);
   await claimOrThrow(guard);
