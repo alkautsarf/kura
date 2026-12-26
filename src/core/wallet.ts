@@ -7,7 +7,7 @@ import {
   deleteWalletKey,
   readPassword,
 } from "./keychain.ts";
-import { getConfig, getWallet, listWallets, removeWallet, setDefaultWallet, upsertWallet } from "./config.ts";
+import { getConfig, getWallet, listWallets, refuseAgents, removeWallet, setDefaultWallet, upsertWallet } from "./config.ts";
 
 export interface NewWalletResult {
   profile: WalletProfile;
@@ -22,6 +22,7 @@ function normalizeKey(hex: string): `0x${string}` {
 export async function createGeneratedWallet(name: string): Promise<NewWalletResult> {
   const privateKey = generatePrivateKey();
   const address = privateKeyToAccount(privateKey).address;
+  await refuseAgents({ name, address });
   await writeWalletKey(name, privateKey);
   const profile: WalletProfile = {
     name,
@@ -37,6 +38,7 @@ export async function createGeneratedWallet(name: string): Promise<NewWalletResu
 export async function createImportedWallet(name: string, hexKey: string): Promise<NewWalletResult> {
   const privateKey = normalizeKey(hexKey);
   const address = privateKeyToAccount(privateKey).address;
+  await refuseAgents({ name, address });
   await writeWalletKey(name, privateKey);
   const profile: WalletProfile = {
     name,

@@ -9,7 +9,8 @@ import {
   updateSessionChain,
   getWallet,
 } from "../core/config.ts";
-import { loadAllChains, getKnownChain, reloadHotChains } from "../core/chains.ts";
+import { loadAllChains, getKnownChain, isLocalChain, networkKind, reloadHotChains } from "../core/chains.ts";
+import { agentName, isAgentsAddress } from "../core/agents.ts";
 import { claim, decide, enqueue, enrich, get, list as listPending, reset as resetPending, withdraw, type Decision } from "./requests.ts";
 import { clearProviderKeys } from "../core/providers.ts";
 import { recentEvents, sseStream, subscribe } from "./events.ts";
@@ -25,13 +26,13 @@ import { fmtCompact } from "../core/format-amount.ts";
 import { resolve as resolveName } from "../core/resolve.ts";
 import { tokenSecurity, addressSecurity } from "../core/goplus.ts";
 import { errorWords } from "../core/error-words.ts";
-import { getClient } from "../core/rpc.ts";
+import { getClient, LOCAL_PATIENCE } from "../core/rpc.ts";
 import { assess } from "../core/risk/index.ts";
-import { signAndSend, signPersonalMessage, signTypedDataV4, type SignGuard } from "../core/signer.ts";
+import { signAndSend, signPersonalMessage, signTypedDataV4, type SignGuard, type Signer } from "../core/signer.ts";
 
 export type JsonHandler = (req: Request, url: URL) => Promise<Response> | Response;
 
-function json(body: unknown, init: ResponseInit = {}): Response {
+export function json(body: unknown, init: ResponseInit = {}): Response {
   return new Response(JSON.stringify(body), {
     ...init,
     headers: { "Content-Type": "application/json", ...(init.headers ?? {}) },
@@ -52,7 +53,7 @@ function notFound(): Response {
 // would otherwise write a sessions["null"] record that every unrelated sandboxed
 // frame on the web would then be handed. Anything that isn't a bare http(s)
 // scheme://host[:port] is refused.
-function validOrigin(origin: string | undefined | null): string | null {
+export function validOrigin(origin: string | undefined | null): string | null {
   if (!origin) return null;
   let parsed: URL;
   try {
@@ -71,14 +72,14 @@ function validOrigin(origin: string | undefined | null): string | null {
 // (daemon/index.ts). A chain added afterwards by `kura chain add` (a separate
 // process, which reloads only its own cache) is on disk but invisible here, so
 // re-read from disk before concluding a chain is unknown.
-async function knownChain(chainId: number): Promise<boolean> {
+export async function knownChain(chainId: number): Promise<boolean> {
   if (getKnownChain(chainId)) return true;
   await reloadHotChains().catch(() => {});
   return !!getKnownChain(chainId);
 }
 
 export const handleHealth: JsonHandler = async () => {
-  return json({ ok: true, version: pkg.version, ts: Date.now() });
+  return json({ ok: true, version: pkg.version, features: ["agent_name", "agents_wallet"], ts: Date.now() });
 };
 
 export const handleChains: JsonHandler = async (_req, url) => {
@@ -234,7 +235,9 @@ export const handleRequestGet: JsonHandler = async (_req, url) => {
   });
 };
 
-interface IncomingRequest {
+export interface IncomingRequest {
+  // The agent that asks, by the name it gives itself.
+  agent?: unknown;
   kind: RequestKind;
   chainId: number;
   source: string;
@@ -247,6 +250,36 @@ interface IncomingRequest {
     gas?: string;
     [k: string]: unknown;
   };
+}
+
+// Why a request cannot be shown or signed as it is. The same bytes can be
+// written in more than one way: from here on there is only one of them.
+export function problemWith(body: IncomingRequest): string | undefined {
+  if (!body.kind || !body.chainId || !body.source) return "kind, chainId, source required";
+  body.payload ??= {};
+  const { payload } = body;
+  // Only a signature is read from its params.
+  if (/sign/i.test(body.kind) && payload.params !== undefined && payload.params !== null && !Array.isArray(payload.params)) return "params is not a list";
+  if ((payload.to as unknown) === "") payload.to = null;
+  // `input` is another name for the same bytes.
+  const { input } = payload;
+  if (input !== undefined && input !== null) {
+    if (payload.data !== undefined && payload.data !== null && String(payload.data).toLowerCase() !== String(input).toLowerCase()) return "data and input differ";
+    payload.data = input as `0x${string}`;
+  }
+  if (body.payload.data !== undefined && body.payload.data !== null) {
+    const data = String(body.payload.data).toLowerCase() || "0x";
+    if (!/^0x[0-9a-f]*$/.test(data) || data.length % 2) return "data is not hex";
+    body.payload.data = data as `0x${string}`;
+  }
+  return body.kind === "eth_signTypedData_v4" ? typedDataProblem((body.payload.params as unknown[] | undefined)?.[1]) : undefined;
+}
+
+// The address a page expects to sign with, where it says so.
+export function namedAddress(body: IncomingRequest): string | undefined {
+  const params = Array.isArray(body.payload.params) ? body.payload.params : [];
+  const named = body.kind === "personal_sign" ? params[1] : body.kind === "eth_signTypedData_v4" ? params[0] : body.payload.from;
+  return typeof named === "string" && /^0x[0-9a-f]{40}$/i.test(named) ? named : undefined;
 }
 
 // A browser puts the page's origin on every request a page makes, and the page
@@ -315,23 +348,23 @@ export const handleRequestsCreate: JsonHandler = async (req) => {
   } catch {
     return badRequest("invalid JSON body");
   }
-  if (!body.kind || !body.chainId || !body.source) {
-    return badRequest("kind, chainId, source required");
+  // This is where the user's wallets are asked for, and only they: the agents'
+  // wallet has a route of its own.
+  if (body && typeof body === "object" && "wallet" in body) {
+    return json({ decision: "reject", reason: "no_such_wallet", error: "this address is for the user's own wallet; the agents' wallet is at /agents/requests" });
   }
-  body.payload ??= {};
-  // The same bytes can be written in more than one way: everything from here on
-  // sees one of them.
-  if (body.payload.data !== undefined && body.payload.data !== null) {
-    const data = String(body.payload.data).toLowerCase() || "0x";
-    if (!/^0x[0-9a-f]*$/.test(data) || data.length % 2) return badRequest("data is not hex");
-    body.payload.data = data as `0x${string}`;
-  }
-  if (body.kind === "eth_signTypedData_v4") {
-    const problem = typedDataProblem((body.payload.params as unknown[] | undefined)?.[1]);
-    if (problem) return badRequest(problem);
-  }
+  const problem = problemWith(body);
+  if (problem) return badRequest(problem);
   if (!speaksForItself(req, body)) {
     return json({ error: "a page can only ask for its own origin" }, { status: 403 });
+  }
+  if (body.agent !== undefined && req.headers.get("origin") !== null) {
+    return json({ error: "a page cannot speak for an agent" }, { status: 403 });
+  }
+  const agent = body.agent === undefined ? undefined : agentName(body.agent);
+  if (agent === null) return json({ decision: "reject", reason: "bad_agent", error: "the name of an agent has 1 to 40 letters, digits, spaces or . _ - : / @ #" });
+  if (await isAgentsAddress(namedAddress(body))) {
+    return json({ decision: "reject", reason: "no_such_wallet", error: "this is for the agents' wallet, not for one of the user's" });
   }
   if (!(await knownChain(body.chainId))) {
     return badRequest(`unknown chain ${body.chainId}`);
@@ -343,10 +376,12 @@ export const handleRequestsCreate: JsonHandler = async (req) => {
     source: body.source,
     payload: { ...body.payload, origin: body.origin ?? sourceToOrigin(body.source) },
     createdAt: Date.now(),
+    ...(agent ? { agent } : {}),
   };
   if (body.kind !== "connect" && body.kind !== "switch_chain") {
     const wallet = await walletForSigning(pending);
     if (!wallet) return json({ decision: "reject", error: WALLET_CHANGED });
+    if (!wallet.address) return json({ decision: "reject", error: `there is no wallet ${wallet.name}` });
     pending.wallet = wallet;
   }
   // Nobody is waiting for the answer any more, so there is nothing to ask.
@@ -403,7 +438,7 @@ export const handleRequestsCreate: JsonHandler = async (req) => {
       spender: typed?.spender ?? semantic?.spender?.address,
       spenderChainId: typed && typedDataChainId((body.payload.params as unknown[] | undefined)?.[1]),
       recipient: riskKind === "send" ? semantic?.recipient?.address : undefined,
-      config: { safeThresholdUsd: cfg.safeThresholdUsd, knownRecipients: riskKind === "send" ? await sentToBefore() : undefined },
+      config: { safeThresholdUsd: cfg.safeThresholdUsd, knownRecipients: riskKind === "send" ? await sentToBefore(body.chainId) : undefined },
     }).catch(() => ({ level: "review" as const, findings: [] }));
     enrich(pending.id, { risk });
     return { simulation, risk, semantic };
@@ -427,7 +462,7 @@ export const handleRequestsCreate: JsonHandler = async (req) => {
     return false;
   };
   const guard = { signal, claim: async () => (await kept()) && claim(pending.id) };
-  const answer = async () => ((await kept()) ? fulfil(body, result, pending.wallet?.name ?? "", preprocessPromise, guard) : withdrawn);
+  const answer = async () => ((await kept()) ? fulfil(body, result, pending, preprocessPromise, guard) : withdrawn);
   try {
     return await Promise.race([withdrawn, answer()]);
   } finally {
@@ -439,10 +474,11 @@ export const handleRequestsCreate: JsonHandler = async (req) => {
 async function fulfil(
   body: IncomingRequest,
   result: { decision: Decision },
-  walletName: string,
+  { wallet: signs, agent }: PendingRequest,
   preprocessPromise: Promise<{ simulation?: SimulationResult; semantic?: SemanticTx }>,
   guard: SignGuard,
 ): Promise<Response> {
+  const wallet = signs as Signer;
   if (result.decision === "approve" && body.kind === "eth_sendTransaction") {
     try {
       // Wait for preprocess so we have the human-readable description for the
@@ -455,7 +491,8 @@ async function fulfil(
         : sentAlong(meta.semantic, body.payload.value, getKnownChain(body.chainId)?.symbol ?? "ETH");
       const description = action && along ? `${action}, ${along}` : action;
       const { txHash } = await signAndSend({
-        walletName,
+        wallet,
+        agent,
         chainId: body.chainId,
         to: body.payload.to ?? null,
         data: body.payload.data ?? "0x",
@@ -512,7 +549,7 @@ async function fulfil(
       const params = (body.payload as { params?: unknown[] }).params ?? [];
       const message = params[0];
       if (!message || typeof message !== "string") return json({ decision: "approve" as const, error: "no message" });
-      const { signature } = await signPersonalMessage(walletName, message, guard);
+      const { signature } = await signPersonalMessage(wallet, message, guard, agent);
       return json({ ...result, signature });
     } catch (err) {
       const msg = errorWords(err);
@@ -525,7 +562,7 @@ async function fulfil(
       const params = (body.payload as { params?: unknown[] }).params ?? [];
       const j = params[1];
       const jsonStr = typeof j === "string" ? j : JSON.stringify(j);
-      const { signature } = await signTypedDataV4(walletName, jsonStr, body.chainId, guard);
+      const { signature } = await signTypedDataV4(wallet, jsonStr, body.chainId, guard, agent);
       return json({ ...result, signature });
     } catch (err) {
       const msg = errorWords(err);
@@ -585,9 +622,11 @@ function enrichedDescription(
   return { text: `Swap ${words} for ~${fmtCompact(inn.delta, inn.decimals)} ${inn.symbol}${which}${venue}`, coin };
 }
 
-// Where the wallets sent something before, from the log of what was signed.
-async function sentToBefore(): Promise<Set<string>> {
-  const events = await readAudit({ type: "tx_signed" }).catch(() => []);
+// Where the wallets sent something before, from the log of what was signed. On a
+// real network only what went out on one counts.
+async function sentToBefore(chainId: number): Promise<Set<string>> {
+  const real = networkKind(chainId) === "real";
+  const events = (await readAudit({ type: "tx_signed" }).catch(() => [])).filter((e) => !real || networkKind(Number(e.payload.chainId)) === "real");
   return new Set(events.map((e) => String(e.payload.recipient ?? e.payload.to ?? "").toLowerCase()));
 }
 
@@ -613,7 +652,7 @@ function mapRiskKind(kind: RequestKind, data: `0x${string}`): "send" | "swap" | 
   return "other";
 }
 
-function sourceToOrigin(source: string): string | undefined {
+export function sourceToOrigin(source: string): string | undefined {
   if (source.startsWith("shim:")) return source.slice(5);
   return undefined;
 }
@@ -885,16 +924,21 @@ export const handleRpcProxy: JsonHandler = async (req, url) => {
   if (!ALLOWED_RPC_METHODS.has(method)) {
     return json({ error: { code: -32601, message: `kura: method ${method} not allowed via /rpc` } });
   }
-  if (!getKnownChain(chainId)) {
+  if (!(await knownChain(chainId))) {
     return json({ error: { code: -32602, message: `unknown chain ${chainId}` } });
   }
   try {
-    const client = await getClient(chainId);
+    const client = await getClient(chainId, isLocalChain(chainId) ? LOCAL_PATIENCE : undefined);
     // viem's client.request takes { method, params } and returns the raw RPC result
     const result = await client.request({ method, params: body.params } as never);
     return json({ result });
   } catch (err) {
-    return json({ error: { code: -32603, message: errorWords(err) } });
+    // With the bytes an app reads a contract's errors from.
+    const said: { code?: unknown; data?: unknown; name: string }[] = [];
+    for (let e = err; e instanceof Error; e = e.cause) said.push(e as never);
+    const node = said.find((e) => e.name === "RpcRequestError");
+    const data = said.map((e) => e.data).find((d) => typeof d === "string");
+    return json({ error: { code: typeof node?.code === "number" ? node.code : -32603, message: errorWords(err), ...(data ? { data } : {}) } });
   }
 };
 

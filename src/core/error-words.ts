@@ -10,7 +10,8 @@ export function leaveOut(address: string): void {
 export function errorWords(err: unknown): string {
   let text = err instanceof Error ? err.message : String(err);
   if (err instanceof BaseError) {
-    text = err.details && !err.shortMessage.includes(err.details) ? `${err.shortMessage} ${err.details}` : err.shortMessage;
+    const { shortMessage = "", details = "" } = err as Partial<BaseError>;
+    text = [shortMessage, shortMessage.includes(details) ? "" : details].filter(Boolean).join(" ") || "it failed";
   }
   text = text.replace(/\b(?:https?|wss?):\/\/[^\s"<>]+/gi, "the RPC");
   for (const part of unsaid) text = text.replaceAll(part, "...");

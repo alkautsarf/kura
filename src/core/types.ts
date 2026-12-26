@@ -48,6 +48,8 @@ export interface PendingRequest {
   createdAt: number;
   // Only on requests that end in a signature.
   wallet?: SigningWallet;
+  // The agent that asks, by the name it gave.
+  agent?: string;
 }
 
 // The wallet a request is signed with, looked up when the request arrives.

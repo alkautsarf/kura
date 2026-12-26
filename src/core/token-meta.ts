@@ -1,6 +1,6 @@
 import { erc20Abi } from "viem";
 import type { Address } from "./types.ts";
-import { getKnownChain } from "./chains.ts";
+import { getKnownChain, isLocalChain } from "./chains.ts";
 import { getClient } from "./rpc.ts";
 import { readAlchemyKey } from "./keychain.ts";
 import { withTimeout } from "./promise.ts";
@@ -39,7 +39,8 @@ export async function getTokenMeta(
         if (own) found = { ...found, symbol: found?.symbol ?? own.symbol, decimals: own.decimals };
       }
       const result = found && { ...found, symbol: tokenName(found.symbol) };
-      META_CACHE.set(key, result);
+      // A local chain that starts again has other tokens at the same addresses.
+      if (!isLocalChain(chainId)) META_CACHE.set(key, result);
       // Something missing may only mean that nobody answered in time.
       if (result?.decimals === undefined) setTimeout(() => META_CACHE.delete(key), 60_000).unref();
       return result;

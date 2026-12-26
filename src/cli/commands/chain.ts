@@ -6,14 +6,19 @@ import {
   listHotChains,
   loadAllChains,
   validateRpc,
-  writeHotChains,
-  reloadHotChains,
+  changeHotChains,
+  isLocalChain,
+  LOCAL_IDS,
+  networkKind,
 } from "../../core/chains.ts";
 import type { ChainCapabilities, KuraChainConfig, Tier } from "../../core/types.ts";
 
 interface ChainArgs {
   _: string[];
   yes?: boolean;
+  name?: string;
+  symbol?: string;
+  testnet?: boolean;
 }
 
 export async function run(args: ChainArgs): Promise<void> {
@@ -78,15 +83,23 @@ async function addCmd(args: ChainArgs): Promise<void> {
   const idArg = args._[1];
   const rpcArg = args._[2];
   if (!idArg || !rpcArg) {
-    throw new Error("usage: kura chain add <id> <rpc-url>");
+    throw new Error("usage: kura chain add <id> <rpc-url> [--yes] [--name NAME] [--symbol SYM] [--testnet]");
   }
   const id = Number(idArg);
-  if (!Number.isFinite(id) || id <= 0) throw new Error(`bad chain id: ${idArg}`);
+  if (!Number.isSafeInteger(id) || id <= 0) throw new Error(`bad chain id: ${idArg}`);
   if (getBundledChain(id)) {
-    throw new Error(`${id} is a bundled chain; cannot override via chain.toml`);
+    throw new Error(`${id} is a bundled chain; cannot override via chain.toml. For a local copy of it: anvil --fork-url URL --chain-id ${LOCAL_IDS.first}`);
   }
-  const existing = listHotChains().find((c) => c.id === id);
-  if (existing && !args.yes) {
+  const kind = networkKind(id);
+  // A network with real money is the user's to add: he answers the questions.
+  if (kind === "real" && !process.stdin.isTTY) {
+    throw new Error(`${id} is not a test network, so only the user adds it, in a terminal. For a chain on this machine: anvil --chain-id ${LOCAL_IDS.first} (up to ${LOCAL_IDS.last})`);
+  }
+  const quiet = kind !== "real" && (args.yes || !process.stdin.isTTY);
+  const entry = (chains: KuraChainConfig[]) => chains.find((c) => c.id === id);
+  const existing = entry(listHotChains());
+  if (quiet) await keepsItsNumber(existing, rpcArg);
+  else if (existing && !args.yes) {
     const ok = await confirm(`chain ${id} (${existing.name}) already in chains.toml; overwrite?`, false);
     if (!ok) {
       console.log("cancelled");
@@ -95,22 +108,23 @@ async function addCmd(args: ChainArgs): Promise<void> {
   }
 
   process.stdout.write(`${COLOR.dim}validating ${rpcArg}...${COLOR.reset} `);
-  let chainId: number;
   try {
-    const r = await validateRpc(rpcArg, id);
-    chainId = r.chainId;
+    const { chainId } = await validateRpc(rpcArg, id);
     console.log(`${COLOR.green}ok${COLOR.reset} (chain id ${chainId})`);
   } catch (err) {
     console.log(`${COLOR.red}FAIL${COLOR.reset}`);
     throw new Error(`rpc validation failed: ${(err as Error).message}`);
   }
 
-  const name = await ask("name", `Chain ${id}`);
-  const symbol = (await ask("native symbol", "ETH")).toUpperCase();
-  const explorer = await ask("explorer url (optional)", "");
-  const testnet = await confirm("is this a testnet?", false);
-  const hyperSync = await ask("hypersync url (optional, leave blank for none)", "");
-  const alchemyNet = await ask("alchemy network slug (optional, leave blank for none)", "");
+  const known = kind === "test" ? (Object.values(await import("viem/chains")) as { id?: number; name?: string; nativeCurrency?: { symbol: string } }[]).find((c) => c.id === id) : undefined;
+  const usual = args.name || existing?.name || known?.name || (kind === "local" ? `Local ${id}` : `Chain ${id}`);
+  const coin = args.symbol || existing?.symbol || known?.nativeCurrency?.symbol || "ETH";
+  const name = quiet ? usual : await ask("name", usual);
+  const symbol = (quiet ? coin : await ask("native symbol", coin)).toUpperCase();
+  const explorer = quiet ? (existing?.explorer ?? "") : await ask("explorer url (optional)", "");
+  const testnet = kind !== "real" || args.testnet || (await confirm("is this a testnet?", false));
+  const hyperSync = quiet ? existing?.hyperSyncUrl : await ask("hypersync url (optional, leave blank for none)", "");
+  const alchemyNet = quiet ? existing?.alchemyNetwork : await ask("alchemy network slug (optional, leave blank for none)", "");
 
   const capabilities: ChainCapabilities = { ...DEFAULT_HOT_CAPABILITIES };
   if (hyperSync) capabilities.history = "hypersync";
@@ -123,23 +137,58 @@ async function addCmd(args: ChainArgs): Promise<void> {
     symbol,
     tier,
     testnet: testnet || undefined,
-    rpcUrl: rpcArg,
     explorer,
     hyperSyncUrl: hyperSync || undefined,
     alchemyNetwork: alchemyNet || undefined,
     capabilities,
+    // Without questions only the address changes.
+    ...(quiet && existing ? { ...existing, name, symbol } : {}),
+    rpcUrl: rpcArg,
   };
 
-  const merged = listHotChains().filter((c) => c.id !== id);
-  merged.push(chain);
-  await writeHotChains(merged);
+  await changeHotChains((chains) => {
+    const now = entry(chains);
+    if (quiet && now && now.rpcUrl !== existing?.rpcUrl && !sameNode(now.rpcUrl, rpcArg)) {
+      throw new Error(`${id} was just taken by ${now.rpcUrl}. Start yours with a number of its own`);
+    }
+    return [...chains.filter((c) => c.id !== id), chain];
+  });
   console.log(`${COLOR.green}OK${COLOR.reset} added ${name} (${id})`);
-  console.log(`${COLOR.dim}note: restart the daemon to pick up the new chain (kura reset --hard)${COLOR.reset}`);
+}
+
+const answers = (chain: KuraChainConfig) => validateRpc(chain.rpcUrl, chain.id).then(() => true, () => false);
+
+function sameNode(a: string, b: string): boolean {
+  const plain = (url: string) => {
+    try {
+      const u = new URL(url);
+      if (u.hostname === "localhost") u.hostname = "127.0.0.1";
+      return u.href;
+    } catch {
+      return url;
+    }
+  };
+  return plain(a) === plain(b);
+}
+
+// Several agents, each with a chain of its own: a number stays with the node it
+// has as long as that one answers. A test network stays with its RPC for good.
+async function keepsItsNumber(existing: KuraChainConfig | undefined, rpcUrl: string): Promise<void> {
+  if (!existing || sameNode(existing.rpcUrl, rpcUrl)) return;
+  const { id } = existing;
+  if (!isLocalChain(id)) throw new Error(`${existing.name} (${id}) is already there. To give it another RPC: kura chain remove ${id}, then add it again`);
+  if (!(await answers(existing))) return;
+  const listed = new Map(listHotChains().map((c) => [c.id, c]));
+  const locals = Array.from({ length: LOCAL_IDS.last - LOCAL_IDS.first + 1 }, (_, i) => LOCAL_IDS.first + i);
+  const busy = await Promise.all(locals.map((n) => (listed.has(n) ? answers(listed.get(n)!) : false)));
+  const free = locals.find((n) => !listed.has(n)) ?? locals.find((_, i) => !busy[i]);
+  throw new Error(`${id} is in use at ${existing.rpcUrl}. ${free ? `Start yours with a number of its own: anvil --chain-id ${free}` : `All local numbers (${LOCAL_IDS.first} to ${LOCAL_IDS.last}) are in use: stop a chain first`}`);
 }
 
 async function removeCmd(args: ChainArgs): Promise<void> {
   const id = Number(args._[1]);
   if (!Number.isFinite(id)) throw new Error("usage: kura chain remove <id>");
+  if (networkKind(id) === "real" && !process.stdin.isTTY) throw new Error(`${id} is not a test network, so only the user removes it, in a terminal`);
   if (getBundledChain(id)) {
     console.log(`${COLOR.yellow}WARN${COLOR.reset} ${id} is a bundled chain; nothing to remove`);
     return;
@@ -147,15 +196,14 @@ async function removeCmd(args: ChainArgs): Promise<void> {
   const hot = listHotChains();
   const found = hot.find((c) => c.id === id);
   if (!found) throw new Error(`chain ${id} not in chains.toml`);
-  if (!args.yes) {
+  // Nobody there to ask: only a test network or a local chain gets this far.
+  if (!args.yes && process.stdin.isTTY) {
     const ok = await confirm(`remove chain ${COLOR.bold}${found.name}${COLOR.reset} (${id})?`, false);
     if (!ok) {
       console.log("cancelled");
       return;
     }
   }
-  const remaining = hot.filter((c) => c.id !== id);
-  await writeHotChains(remaining);
-  await reloadHotChains();
+  await changeHotChains((chains) => chains.filter((c) => c.id !== id));
   console.log(`${COLOR.green}OK${COLOR.reset} removed ${found.name} (${id})`);
 }

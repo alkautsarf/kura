@@ -1,4 +1,4 @@
-import { decodeFunctionData, encodeFunctionData, formatUnits, getTypesForEIP712Domain, parseAbi, type Hex } from "viem";
+import { decodeFunctionData, encodeFunctionData, formatUnits, getTypesForEIP712Domain, isAddress, parseAbi, type Hex } from "viem";
 import type { Address } from "./types.ts";
 import { getKnownChain } from "./chains.ts";
 import { getTokenMeta, getContractLabel, isPermit2, isUnlimited, isWrappedCoin, quoted, type TokenMeta } from "./token-meta.ts";
@@ -79,6 +79,8 @@ export interface DescribeInput {
   to: Address | null;
   data: Hex;
   value?: string;
+  // Ask nobody but the chain itself for names.
+  offline?: boolean;
 }
 
 // The chain's own coin that goes out with a call, in words. Undefined when none
@@ -180,7 +182,7 @@ export async function describeTx(input: DescribeInput): Promise<SemanticTx> {
   }
 
   // Unknown selector: try external sig lookup
-  const found = await lookupSignature(selector).catch(() => null);
+  const found = input.offline ? null : await lookupSignature(selector).catch(() => null);
   const fnSignature = found ? shortName(found, 200) : undefined;
   return {
     kind: "contract",
@@ -534,6 +536,13 @@ export function typedDataChainId(json: unknown): number | undefined {
   const obj = (typeof json === "string" ? safeJson(json) : json) as TypedData | null;
   const domain = obj ? signedDomain(obj) : {};
   return "chainId" in domain ? Number(domain.chainId) : undefined;
+}
+
+// The contract it is for, when that is part of what is signed.
+export function typedDataContract(json: unknown): Address | undefined {
+  const obj = (typeof json === "string" ? safeJson(json) : json) as TypedData | null;
+  const contract = obj ? signedDomain(obj).verifyingContract : undefined;
+  return typeof contract === "string" && isAddress(contract, { strict: false }) ? (contract as Address) : undefined;
 }
 
 // How much a permit allows. Undefined when the signature does not say, which is

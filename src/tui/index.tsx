@@ -14,7 +14,7 @@ import { getOrCreateSecret } from "../core/secret.ts";
 import type { History } from "../core/history.ts";
 import type { Address, ActivityItem, KuraChainConfig, NetworkMode, Portfolio, WalletProfile } from "../core/types.ts";
 import type { AllChainsPortfolio } from "../core/portfolio.ts";
-import { getKnownChain, reloadHotChains, validateRpc, writeHotChains, listHotChains, getBundledChain, mergeChains, DEFAULT_HOT_CAPABILITIES } from "../core/chains.ts";
+import { getKnownChain, reloadHotChains, validateRpc, changeHotChains, listHotChains, getBundledChain, mergeChains, DEFAULT_HOT_CAPABILITIES } from "../core/chains.ts";
 import { resolve as resolveName } from "../core/resolve.ts";
 import { encodeErc20Transfer } from "../core/decode-tx.ts";
 import { attachRestoreHandlers, disableTerminalNotifications, quit, setActiveRenderer } from "../core/terminal.ts";
@@ -439,15 +439,27 @@ function App(props: AppProps) {
   // [g]: the next history comes from its source, not from the daemon's memory.
   let askAnew = false;
   let allPortfolioCtrl: AbortController | null = null;
-  const [portfolio] = createResource(
+  // When the numbers on screen are from. Said once they are no longer fresh.
+  const [clock, setClock] = createSignal(Date.now());
+  const [homeAt, setHomeAt] = createSignal(0);
+  const [allAt, setAllAt] = createSignal(0);
+  const asOf = () => {
+    const at = view() === "all-chains" ? allAt() : homeAt();
+    return at && clock() - at > 2 * 60_000 ? `as of ${new Date(at).toTimeString().slice(0, 5)}` : "";
+  };
+  const [portfolio] = createResource<Portfolio | null, readonly [number, number, Address]>(
     () => [committedChainId(), tick(), wallet().address] as const,
-    async ([cid, _t, addr]) => {
+    async ([cid, _t, addr], { value }) => {
       portfolioCtrl?.abort();
       portfolioCtrl = new AbortController();
+      const before = value?.chainId === cid && value.address.toLowerCase() === addr.toLowerCase() ? value : null;
+      if (!before) setHomeAt(0);
       try {
-        return await getSignal<Portfolio>(`/portfolio?chain=${cid}&address=${addr}`, portfolioCtrl.signal);
+        const got = await getSignal<Portfolio>(`/portfolio?chain=${cid}&address=${addr}`, portfolioCtrl.signal);
+        setHomeAt(Date.now());
+        return got;
       } catch {
-        return null;
+        return before;
       }
     },
   );
@@ -455,16 +467,20 @@ function App(props: AppProps) {
   // (5-10s cold) doesn't fire when the user is on home. The fresh signal lets
   // [g] inside the view bypass the daemon's 15s cache.
   const [allPortfolioFresh, setAllPortfolioFresh] = createSignal(0);
-  const [allPortfolio] = createResource(
+  const [allPortfolio] = createResource<AllChainsPortfolio | null, readonly [number, Address, string, number]>(
     () => (view() === "all-chains" ? [tick(), wallet().address, wallet().name, allPortfolioFresh()] as const : null),
-    async ([_t, addr, name, freshTick]) => {
+    async ([_t, addr, name, freshTick], { value }) => {
+      const before = value?.address.toLowerCase() === addr.toLowerCase() ? value : null;
+      if (!before) setAllAt(0);
       allPortfolioCtrl?.abort();
       allPortfolioCtrl = new AbortController();
       try {
         const qs = `address=${addr}&wallet=${encodeURIComponent(name)}${freshTick > 0 ? "&fresh=1" : ""}`;
-        return await getSignal<AllChainsPortfolio>(`/portfolio/all?${qs}`, allPortfolioCtrl.signal);
+        const got = await getSignal<AllChainsPortfolio>(`/portfolio/all?${qs}`, allPortfolioCtrl.signal);
+        setAllAt(Date.now());
+        return got;
       } catch {
-        return null;
+        return before;
       }
     },
   );
@@ -485,11 +501,34 @@ function App(props: AppProps) {
 
   // Only tick when the user can actually see the data , avoids racking up
   // background daemon roundtrips while they're managing wallets or sessions.
-  const interval = setInterval(() => {
+  // The window can stay open for days: it asks only while somebody looks at it,
+  // and at once when he comes back.
+  let away = false;
+  let lastUsed = Date.now();
+  const idle = () => Date.now() - lastUsed > 10 * 60_000;
+  const refresh = () => {
     if (view() === "home" || view() === "history" || view() === "all-chains") setTick((t) => t + 1);
+  };
+  const back = () => {
+    const wasUnused = away || idle();
+    away = false;
+    lastUsed = Date.now();
+    if (wasUnused) refresh();
+  };
+  const left = () => { away = true; };
+  renderer.on("focus", back);
+  renderer.on("blur", left);
+  useKeyboard(back);
+  // Nobody touched it for a while: he may still be watching, so it goes on slowly.
+  let beats = 0;
+  const interval = setInterval(() => {
+    setClock(Date.now());
+    if (!away && (!idle() || ++beats % 10 === 0)) refresh();
   }, 30_000);
   onCleanup(() => {
     clearInterval(interval);
+    renderer.off("focus", back);
+    renderer.off("blur", left);
     portfolioCtrl?.abort();
     historyCtrl?.abort();
     allPortfolioCtrl?.abort();
@@ -634,6 +673,9 @@ function App(props: AppProps) {
       <box flexDirection="row" justifyContent="space-between" border={["bottom"]} borderColor="#333">
         <text attributes={1}>kura</text>
         <box flexDirection="row">
+          <Show when={asOf()}>
+            <text fg="#f9a825">{`${asOf()} · `}</text>
+          </Show>
           <text fg={ROW_COLORS.amount}>{fmtAddr(wallet().address)}</text>
           <text fg={ROW_COLORS.dim}> · </text>
           <text>{wallet().name}</text>
@@ -2172,7 +2214,6 @@ function ChainView(props: {
     setBusy(true);
     setStatus(`writing chains.toml...`);
     try {
-      const existing = listHotChains().filter((c) => c.id !== id);
       const chain: KuraChainConfig = {
         id,
         name,
@@ -2183,7 +2224,7 @@ function ChainView(props: {
         explorer,
         capabilities: { ...DEFAULT_HOT_CAPABILITIES },
       };
-      await writeHotChains([...existing, chain]);
+      await changeHotChains((chains) => [...chains.filter((x) => x.id !== id), chain]);
       props.onChange();
       const all = await reload();
       const idx = all.findIndex((c) => c.id === id);
@@ -2208,8 +2249,7 @@ function ChainView(props: {
     setBusy(true);
     setStatus(`removing ${c.name}...`);
     try {
-      const remaining = listHotChains().filter((x) => x.id !== c.id);
-      await writeHotChains(remaining);
+      await changeHotChains((chains) => chains.filter((x) => x.id !== c.id));
       props.onChange();
       const all = await reload();
       setSelected((s) => Math.max(0, Math.min(all.length - 1, s)));

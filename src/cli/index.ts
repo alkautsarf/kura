@@ -10,13 +10,17 @@ export async function run(argv: string[]): Promise<void> {
     process.exit(1);
   }
 
-  await reloadHotChains();
+  // A file that cannot be read must not keep a command from running, least of all
+  // `agents stop`.
+  await reloadHotChains().catch((err: Error) => console.error(`${COLOR.yellow}chains.toml cannot be read, your own networks are missing:${COLOR.reset} ${err.message}`));
 
   // `reset` skips the upfront daemon check because the command itself decides
   // what to do when daemon is unreachable (soft reset surfaces the error and
   // suggests --hard; --hard restarts via launchctl regardless).
   const NO_DAEMON_NEEDED = new Set(["init", "daemon", "popup", "proxy", "wallet", "chain", "reset", "rpc"]);
-  if (!NO_DAEMON_NEEDED.has(cmd)) {
+  // The switch of the agents' wallet works without the daemon too.
+  const alone = cmd === "agents" && ["create", "stop", "start", "log"].includes(rest[0] ?? "");
+  if (!NO_DAEMON_NEEDED.has(cmd) && !alone) {
     const ok = await checkDaemon();
     if (!ok) {
       printDaemonDown(`run ${COLOR.bold}kura daemon${COLOR.reset} in another pane first.`);
@@ -100,9 +104,14 @@ export async function run(argv: string[]): Promise<void> {
         return await run(normalized);
       }
       case "chain": {
-        const args = mri<any>(rest, { boolean: ["yes"], alias: { y: "yes" } });
+        const args = mri<any>(rest, { string: ["name", "symbol"], boolean: ["yes", "testnet"], alias: { y: "yes" } });
         const { run } = await import("./commands/chain.ts");
-        return await run({ _: args._, yes: args.yes });
+        return await run(args);
+      }
+      case "agents": {
+        // Strings, so that no address, amount or data is read as a number.
+        const { parse, run } = await import("./commands/agents.ts");
+        return await run(parse(rest));
       }
       case "rpc": {
         const args = mri<any>(rest);

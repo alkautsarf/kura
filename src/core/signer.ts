@@ -1,7 +1,7 @@
-import { createWalletClient, formatUnits, http, type Hex, type Address } from "viem";
-import { privateKeyToAccount } from "viem/accounts";
+import { createWalletClient, formatUnits, http, keccak256, type Hex, type Address } from "viem";
+import { privateKeyToAccount, type PrivateKeyAccount } from "viem/accounts";
 import { getKnownChain } from "./chains.ts";
-import { resolveChainRpcUrl } from "./providers.ts";
+import { refreshRpcSettings, resolveChainRpcUrl } from "./providers.ts";
 import { readWalletKey } from "./keychain.ts";
 import { logAudit } from "./audit-log.ts";
 import { describeTypedData, typedDataChainId } from "./decode-tx.ts";
@@ -32,8 +32,22 @@ async function claimOrThrow(guard: SignGuard): Promise<void> {
   if (!(await guard.claim())) throw new Error("request withdrawn before it was signed");
 }
 
-export interface SignSendInput {
-  walletName: string;
+// The wallet that signs: its name leads to a key, and the key must be the one of
+// its address.
+export interface Signer {
+  name: string;
+  address: Address;
+}
+
+async function accountOf({ name, address }: Signer, reason: string, signal: AbortSignal): Promise<PrivateKeyAccount> {
+  const key = await readWalletKey(name, reason, signal);
+  if (!key) throw new Error("the key of this wallet is not in the keychain");
+  const account = privateKeyToAccount((key.startsWith("0x") ? key : "0x" + key) as Hex);
+  if (account.address.toLowerCase() !== address.toLowerCase()) throw new Error("the key in the keychain is not the one of this wallet");
+  return account;
+}
+
+export interface Transaction {
   chainId: number;
   to: Address | null;
   data?: Hex;
@@ -41,51 +55,79 @@ export interface SignSendInput {
   gas?: string;
   maxFeePerGas?: string;
   maxPriorityFeePerGas?: string;
+  // For a transaction of the older kind, without the two above.
+  gasPrice?: string;
   nonce?: number;
-  description?: string;
-  recipient?: Address;
 }
 
-export async function signAndSend(input: SignSendInput, guard: SignGuard): Promise<{ txHash: Hex }> {
+// Signs exactly this transaction and sends it. `signed` hears its hash and its
+// number before it goes out.
+export async function sendFrom(
+  account: PrivateKeyAccount,
+  input: Transaction,
+  guard: SignGuard,
+  { rpcUrl, timeout = 5_000, retries = 2, signed }: { rpcUrl?: string; timeout?: number; retries?: number; signed?: (hash: Hex, nonce: number) => void } = {},
+): Promise<Hex> {
+  await refreshRpcSettings({ now: true });
   const chain = getKnownChain(input.chainId);
   if (!chain) throw new Error(`unknown chain ${input.chainId}`);
-  // LAContext renders this after "kura-signer is trying to <reason>" — keep
-  // it as a clean verb phrase without redundant "kura:" prefix.
-  const action = input.description ?? fmtValueFor(`Send`, input.value, chain.symbol);
-  const reason = `${action} (${chain.name}, ${input.walletName})`;
-  const key = await readWalletKey(input.walletName, reason, guard.signal);
-  if (!key) throw new Error("the key of this wallet is not in the keychain");
-  const normalized = (key.startsWith("0x") ? key : "0x" + key) as Hex;
-  const account = privateKeyToAccount(normalized);
-  const url = await resolveChainRpcUrl(chain);
+  const url = rpcUrl ?? (await resolveChainRpcUrl(chain));
+  const wanted = { to: input.to?.toLowerCase() || undefined, data: (input.data ?? "0x").toLowerCase(), value: input.value ? BigInt(input.value) : 0n };
   const walletClient = createWalletClient({
     // viem looks up nonce, gas and fees before it signs, which can take seconds.
     // Claiming inside signTransaction keeps the request stoppable until then.
     account: {
       ...account,
       signTransaction: async (tx, options) => {
+        // viem lets the RPC fill in what is missing. What was asked for stays.
+        if (tx.chainId !== chain.id || tx.to?.toLowerCase() !== wanted.to || (tx.data ?? "0x").toLowerCase() !== wanted.data || (tx.value ?? 0n) !== wanted.value) {
+          throw new Error(`the RPC of ${chain.name} answers with another transaction`);
+        }
         await claimOrThrow(guard);
-        return account.signTransaction(tx, options);
+        const raw = await account.signTransaction(tx, options);
+        signed?.(keccak256(raw as Hex), Number(tx.nonce));
+        return raw;
       },
     },
     chain: { id: chain.id, name: chain.name, nativeCurrency: { name: chain.symbol, symbol: chain.symbol, decimals: 18 }, rpcUrls: { default: { http: [url] } } },
     // Cap Alchemy hangs at 5s + 2 retries, same as the read client in rpc.ts.
     // Without this a sticky DNS or idle-closed connection on the write path
     // blocks the popup signer indefinitely.
-    transport: http(url, { timeout: 5_000, retryCount: 2, retryDelay: 200 }),
+    transport: http(url, { timeout, retryCount: retries, retryDelay: 200 }),
   });
-  const txHash = await walletClient.sendTransaction({
-    to: input.to ?? undefined,
+  return walletClient.sendTransaction({
+    to: input.to || undefined,
     data: input.data ?? "0x",
-    value: input.value ? BigInt(input.value) : 0n,
+    value: wanted.value,
     gas: input.gas ? BigInt(input.gas) : undefined,
     maxFeePerGas: input.maxFeePerGas ? BigInt(input.maxFeePerGas) : undefined,
     maxPriorityFeePerGas: input.maxPriorityFeePerGas ? BigInt(input.maxPriorityFeePerGas) : undefined,
+    gasPrice: input.gasPrice ? BigInt(input.gasPrice) : undefined,
     nonce: input.nonce,
   } as never);
+}
+
+export interface SignSendInput extends Transaction {
+  wallet: Signer;
+  description?: string;
+  recipient?: Address;
+  // Who asked, when it was an agent.
+  agent?: string;
+}
+
+const asked = (agent: string | undefined) => (agent ? `, asked by the agent ${agent}` : "");
+
+export async function signAndSend(input: SignSendInput, guard: SignGuard): Promise<{ txHash: Hex }> {
+  const chain = getKnownChain(input.chainId);
+  if (!chain) throw new Error(`unknown chain ${input.chainId}`);
+  // LAContext renders this after "kura-signer is trying to <reason>": keep
+  // it as a clean verb phrase without redundant "kura:" prefix.
+  const action = input.description ?? fmtValueFor(`Send`, input.value, chain.symbol);
+  const account = await accountOf(input.wallet, `${action} (${chain.name}, ${input.wallet.name}${asked(input.agent)})`, guard.signal);
+  const txHash = await sendFrom(account, input, guard);
   await logAudit("tx_signed", {
     chainId: input.chainId,
-    walletName: input.walletName,
+    walletName: input.wallet.name,
     txHash,
     to: input.to,
     recipient: input.recipient,
@@ -93,20 +135,21 @@ export async function signAndSend(input: SignSendInput, guard: SignGuard): Promi
   return { txHash };
 }
 
-export async function signPersonalMessage(walletName: string, message: string, guard: SignGuard): Promise<{ signature: Hex }> {
-  const key = await readWalletKey(walletName, `Sign message (${walletName})`, guard.signal);
-  if (!key) throw new Error("the key of this wallet is not in the keychain");
-  const normalized = (key.startsWith("0x") ? key : "0x" + key) as Hex;
-  const account = privateKeyToAccount(normalized);
+export async function signPersonalMessage(wallet: Signer, message: string, guard: SignGuard, agent?: string): Promise<{ signature: Hex }> {
+  const account = await accountOf(wallet, `Sign message (${wallet.name}${asked(agent)})`, guard.signal);
   await claimOrThrow(guard);
-  // viem signMessage handles personal_sign EIP-191 framing automatically. It
-  // gets the bytes, not a string: a hash is not text and would not survive one.
-  const signature = await account.signMessage({ message: { raw: messageBytes(message) } });
-  await logAudit("message_signed", { walletName, kind: "personal_sign" });
+  const signature = await signText(account, message);
+  await logAudit("message_signed", { walletName: wallet.name, kind: "personal_sign" });
   return { signature };
 }
 
-export async function signTypedDataV4(walletName: string, json: string, requestChainId: number, guard: SignGuard): Promise<{ signature: Hex }> {
+// viem signMessage handles personal_sign EIP-191 framing automatically. It gets
+// the bytes, not a string: a hash is not text and would not survive one.
+export function signText(account: PrivateKeyAccount, message: string): Promise<Hex> {
+  return account.signMessage({ message: { raw: messageBytes(message) } });
+}
+
+export async function signTypedDataV4(wallet: Signer, json: string, requestChainId: number, guard: SignGuard, agent?: string): Promise<{ signature: Hex }> {
   const parsed = JSON.parse(json);
   const chainId = typedDataChainId(parsed);
   const chain = chainId ? getKnownChain(chainId) : undefined;
@@ -114,14 +157,9 @@ export async function signTypedDataV4(walletName: string, json: string, requestC
   const verb = semantic?.description ?? `Sign ${quoted(shortName(String(parsed?.domain?.name ?? "typed data")))}`;
   // Capitalize first letter so it reads naturally after "is trying to".
   const action = verb.length > 0 ? verb[0]!.toUpperCase() + verb.slice(1) : verb;
-  const ctx = chain ? `(${chain.name}, ${walletName})` : `(${walletName})`;
-  const reason = `${action} ${ctx}`;
-  const key = await readWalletKey(walletName, reason, guard.signal);
-  if (!key) throw new Error("the key of this wallet is not in the keychain");
-  const normalized = (key.startsWith("0x") ? key : "0x" + key) as Hex;
-  const account = privateKeyToAccount(normalized);
+  const account = await accountOf(wallet, `${action} (${chain ? `${chain.name}, ` : ""}${wallet.name}${asked(agent)})`, guard.signal);
   await claimOrThrow(guard);
   const signature = await account.signTypedData(parsed);
-  await logAudit("message_signed", { walletName, kind: "eth_signTypedData_v4" });
+  await logAudit("message_signed", { walletName: wallet.name, kind: "eth_signTypedData_v4" });
   return { signature };
 }

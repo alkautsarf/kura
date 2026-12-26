@@ -48,12 +48,16 @@ writeConfig(0);
 const touchLog = join(home, "touch.log");
 const touchHold = join(home, "touch.hold");
 const quoted = (path: string) => `'${path}'`;
+const touchNo = join(home, "touch.no");
 writeFileSync(process.env.KURA_SIGNER, `#!/bin/sh
+if [ "$1" = auth ]; then echo "up $3" >> ${quoted(touchLog)}; [ -f ${quoted(touchNo)} ] && exit 2; exit 0; fi
+if [ "$1" = store ]; then cat > ${quoted(join(home, "keys"))}/"$2"; exit 0; fi
 [ -f ${quoted(join(home, "keys"))}/"$2" ] || exit 3
 [ "$1" = has ] && exit 0
 echo "up $4" >> ${quoted(touchLog)}
 trap 'echo closed >> ${quoted(touchLog)}; exit 143' TERM
 while [ -f ${quoted(touchHold)} ]; do sleep 0.02; done
+[ -f ${quoted(touchNo)} ] && exit 2
 echo touched >> ${quoted(touchLog)}
 cat ${quoted(join(home, "keys"))}/"$2"
 `);
@@ -62,6 +66,8 @@ chmodSync(process.env.KURA_SIGNER, 0o755);
 export const touchId = {
   hold: () => writeFileSync(touchHold, ""),
   touch: () => rmSync(touchHold, { force: true }),
+  // Whether the user says no when only his finger is asked for.
+  refuse: (no: boolean) => (no ? writeFileSync(touchNo, "") : rmSync(touchNo, { force: true })),
   // What happened to the prompts so far: "up <reason>", "touched", "closed".
   log: (): string[] => (existsSync(touchLog) ? readFileSync(touchLog, "utf8").trim().split("\n").filter(Boolean) : []),
 };
@@ -84,6 +90,9 @@ export const terminal = {
   // Set to make the search for a terminal wait.
   sessionLookup: undefined as Promise<void> | undefined,
 };
+
+// What was written to the keychain: "service account" to password.
+export const keychain = new Map<string, string>();
 
 const realSpawn = Bun.spawn;
 function program(stdout: string, exited: Promise<number> = Promise.resolve(0)): unknown {
@@ -117,6 +126,14 @@ function fakeSpawn(options: { cmd: string[] }): unknown {
       terminal.raised += 1;
       return program("");
     case "security":
+      if (args[0] === "-i") {
+        return { ...(program("") as object), stdin: { write: (line: string) => {
+          const [, service, account, key] = /-s (\S+) -a (\S+) .*-w (\S+)\n$/.exec(line)!;
+          keychain.set(`${service} ${account}`, key!);
+        }, end: () => {} } };
+      }
+      if (args[0] === "delete-generic-password") return program("", Promise.resolve(keychain.delete(`${args[2]} ${args[4]}`) ? 0 : 44));
+      if (keychain.has(`${args[2]} ${args[4]}`)) return program(`${keychain.get(`${args[2]} ${args[4]}`)}\n`);
       for (const service of ["dev.api.tenderly", ...web.keys]) if (args.includes(service)) return program(service === "dev.rpc.ankr" ? "https://rpc.ankr.com/eth/test-ankr-key-000000000000\n" : "test-key\n");
       return { ...(program("", Promise.resolve(44)) as object), stderr: new Response("could not be found").body };
   }
@@ -139,6 +156,8 @@ class Gate {
 
 export const chain = {
   sent: [] as Hex[],
+  // Every call to a chain: "8453 eth_call".
+  calls: [] as string[],
   nonce: new Gate(),
   send: new Gate(),
 };
@@ -173,7 +192,8 @@ const string = (value: string) => encodeAbiParameters([{ type: "string" }], [val
 const uint = (value: bigint) => encodeAbiParameters([{ type: "uint256" }], [value]);
 
 async function rpc(chainId: number, method: string, params: any[]): Promise<unknown> {
-  if (web.rpc[method]) return web.rpc[method](params);
+  chain.calls.push(`${chainId} ${method}`);
+  if (web.rpc[method]) return web.rpc[method](params, chainId);
   switch (method) {
     case "eth_chainId": return `0x${chainId.toString(16)}`;
     case "eth_getTransactionCount": await chain.nonce.pass(); return "0x7";
@@ -204,7 +224,7 @@ export const web = {
   keys: [] as string[],
   hosts: {} as Record<string, (body: any, url: URL) => unknown>,
   // What the chain knows besides, by method.
-  rpc: {} as Record<string, (params: any[]) => unknown>,
+  rpc: {} as Record<string, (params: any[], chainId?: number) => unknown>,
   asked: [] as string[],
 };
 
@@ -219,6 +239,7 @@ globalThis.fetch = (async (input: Request | string | URL, init?: RequestInit) =>
       ? { jsonrpc: "2.0", id: call.id, error: { code: -32601, message: `no stand-in for ${call.method}` } }
       : { jsonrpc: "2.0", id: call.id, result });
   }
+  if (url.hostname !== "chain.test") web.asked.push(url.hostname);
   if (url.hostname === "api.tenderly.co") {
     const from = JSON.parse(String(init?.body)).from as string;
     simulation.from.push(from);
@@ -238,13 +259,12 @@ globalThis.fetch = (async (input: Request | string | URL, init?: RequestInit) =>
     return Response.json({ result: { [address]: { is_honeypot: flagged.has(address) ? "1" : "0", is_open_source: "1" } } });
   }
   if (web.hosts[url.hostname]) {
-    web.asked.push(url.hostname);
     const answer = web.hosts[url.hostname]!(init?.body ? JSON.parse(String(init.body)) : undefined, url);
     return answer instanceof Response ? answer : Response.json(answer);
   }
   throw new Error(`no stand-in for ${url.hostname}`);
 }) as typeof fetch;
-writeFileSync(join(home, "rpc.toml"), `[overrides]\n"1" = "https://chain.test/1"\n"8453" = "https://chain.test/8453"\n"143" = "https://chain.test/143"\n`);
+writeFileSync(join(home, "rpc.toml"), `[overrides]\n"1" = "https://chain.test/1"\n"8453" = "https://chain.test/8453"\n"143" = "https://chain.test/143"\n"11155111" = "https://chain.test/11155111"\n`);
 
 // --- daemon ----------------------------------------------------------------
 
@@ -335,6 +355,8 @@ export async function settle(): Promise<void> {
   terminal.apps = [REX_APP];
   terminal.sessions = [{ session_id: "session:first" }];
   chain.sent.length = 0;
+  chain.calls.length = 0;
+  web.rpc = {};
   simulation.from.length = 0;
   simulation.reason = undefined;
   simulation.swap = undefined;

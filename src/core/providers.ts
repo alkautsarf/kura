@@ -1,10 +1,10 @@
 import { existsSync, statSync } from "node:fs";
 import { readFile, writeFile, rename } from "node:fs/promises";
 import { readAlchemyKey, readAnkrKey, readPassword } from "./keychain.ts";
-import { getKnownChain, ALCHEMY_PLACEHOLDER } from "./chains.ts";
+import { getKnownChain, reloadHotChains, ALCHEMY_PLACEHOLDER } from "./chains.ts";
 import { ensureKuraHome } from "./config.ts";
 import { leaveOut } from "./error-words.ts";
-import { PATH_RPC } from "./paths.ts";
+import { PATH_CHAINS, PATH_RPC } from "./paths.ts";
 import type { KuraChainConfig } from "./types.ts";
 
 // ---------------------------------------------------------------------------
@@ -31,6 +31,7 @@ const DEFAULT_SETTINGS: RpcSettings = { provider: "auto", overrides: {} };
 
 let settings: RpcSettings = DEFAULT_SETTINGS;
 let settingsMtime = -1;
+let chainsMtime = -1;
 let settingsGeneration = 0;
 let lastStatAt = 0;
 const STAT_THROTTLE_MS = 1_000;
@@ -74,15 +75,21 @@ export async function writeRpcSettings(next: RpcSettings, path: string = PATH_RP
 }
 
 /**
- * Reloads rpc.toml if it changed (stat throttled to once a second). Every
- * change bumps a generation counter that consumers compare against the one
- * they built with, so no caller can swallow the change for another, and
- * clears the cached provider keys so a rotated key is picked up too.
+ * Reloads rpc.toml and chains.toml if they changed (stat throttled to once a
+ * second, unless `now` is set). Every change bumps a generation counter that
+ * consumers compare against the one they built with, so no caller can swallow
+ * the change for another. A change of rpc.toml also clears the cached provider
+ * keys, so a rotated key is picked up too.
  */
-export async function refreshRpcSettings(): Promise<void> {
-  const now = Date.now();
-  if (settingsMtime !== -1 && now - lastStatAt < STAT_THROTTLE_MS) return;
-  lastStatAt = now;
+export async function refreshRpcSettings({ now = false } = {}): Promise<void> {
+  if (!now && settingsMtime !== -1 && Date.now() - lastStatAt < STAT_THROTTLE_MS) return;
+  lastStatAt = Date.now();
+  const c = currentMtime(PATH_CHAINS);
+  if (c !== chainsMtime) {
+    await reloadHotChains().catch(() => {});
+    if (chainsMtime !== -1) settingsGeneration++;
+    chainsMtime = c;
+  }
   const m = currentMtime(PATH_RPC);
   if (m === settingsMtime) return;
   settings = await readRpcSettings();
@@ -93,7 +100,7 @@ export async function refreshRpcSettings(): Promise<void> {
   settingsMtime = m;
 }
 
-/** Bumps whenever rpc.toml changes; cache owners rebuild when it moves. */
+/** Bumps whenever rpc.toml or chains.toml changes; cache owners rebuild when it moves. */
 export function rpcSettingsGeneration(): number {
   return settingsGeneration;
 }

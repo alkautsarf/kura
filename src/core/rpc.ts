@@ -35,17 +35,21 @@ function chainToViem(chain: KuraChainConfig, rpcUrl: string): Chain {
   });
 }
 
+// A local copy of a big network fetches what it needs on first use. A node on
+// this machine that is not there says so at once.
+export const LOCAL_PATIENCE = { timeout: 60_000, retryCount: 0 };
+
 const clientCache = new Map<number, PublicClient>();
 let builtForGeneration = -1;
 
-export async function getClient(chainId: number): Promise<PublicClient> {
+export async function getClient(chainId: number, patience?: { timeout: number; retryCount: number }): Promise<PublicClient> {
   // rpc.toml changed (kura rpc set/provider, or a hand edit): rebuild clients.
   await refreshRpcSettings();
   if (builtForGeneration !== rpcSettingsGeneration()) {
     clientCache.clear();
     builtForGeneration = rpcSettingsGeneration();
   }
-  const cached = clientCache.get(chainId);
+  const cached = patience ? undefined : clientCache.get(chainId);
   if (cached) return cached;
   const chain = getKnownChain(chainId);
   if (!chain) throw new Error(`unknown chain ${chainId}`);
@@ -58,13 +62,13 @@ export async function getClient(chainId: number): Promise<PublicClient> {
   // but the worst case stays bounded (~5.5s total: 5s + 0.2s + 0.3s of retry).
   const client = createPublicClient({
     chain: viemChain,
-    transport: http(url, {
+    transport: http(url, patience ?? {
       timeout: 5_000,
       retryCount: 2,
       retryDelay: 200,
     }),
   }) as PublicClient;
-  clientCache.set(chainId, client);
+  if (!patience) clientCache.set(chainId, client);
   return client;
 }
 

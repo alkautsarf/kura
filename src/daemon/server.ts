@@ -33,6 +33,7 @@ import {
   handleRisk,
   handleRpcProxy,
 } from "./handlers.ts";
+import { handleAgents, handleAgentsRequest } from "./agents.ts";
 
 export interface Route {
   method: string;
@@ -71,6 +72,9 @@ export const ROUTES: Route[] = [
   { method: "POST", pattern: /^\/requests$/, handler: handleRequestsCreate, authRequired: true, page: true },
   { method: "POST", pattern: /^\/requests\/reset$/, handler: handleRequestsReset, authRequired: true },
   { method: "POST", pattern: /^\/requests\/[a-zA-Z0-9-]+\/decision$/, handler: handleRequestDecide, authRequired: true },
+  // The agents' wallet. It has no window, and a page cannot reach it.
+  { method: "GET", pattern: /^\/agents$/, handler: handleAgents, authRequired: true },
+  { method: "POST", pattern: /^\/agents\/requests$/, handler: handleAgentsRequest, authRequired: true },
   { method: "GET", pattern: /^\/balance$/, handler: handleBalance, authRequired: true },
   { method: "GET", pattern: /^\/portfolio$/, handler: handlePortfolio, authRequired: true },
   { method: "GET", pattern: /^\/portfolio\/all$/, handler: handlePortfolioAll, authRequired: true },

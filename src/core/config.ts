@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { mkdir, readFile, writeFile, rename } from "node:fs/promises";
 import { dirname } from "node:path";
 import type { KuraConfig, WalletProfile } from "./types.ts";
+import { isAgentsAddress } from "./agents.ts";
 import { KURA_HOME, PATH_CONFIG, PATH_STATE } from "./paths.ts";
 
 export const DEFAULT_CONFIG: KuraConfig = {
@@ -193,7 +194,15 @@ export async function getWallet(name: string): Promise<WalletProfile | null> {
   return state.wallets[name] ?? null;
 }
 
+// The agents' wallet is none of his, by name or by address. One that has the
+// name from before keeps it.
+export async function refuseAgents({ name, address }: Pick<WalletProfile, "name" | "address">): Promise<void> {
+  if (await isAgentsAddress(address)) throw new Error("this is the address of the agents' wallet: see `kura agents`");
+  if (/^agents(\.|$)/i.test(name) && !(await getWallet(name))) throw new Error('the name "agents" is kept for the agents\' wallet: see `kura agents`');
+}
+
 export async function upsertWallet(profile: WalletProfile): Promise<void> {
+  await refuseAgents(profile);
   await mutateState((state) => {
     state.wallets[profile.name] = profile;
   });

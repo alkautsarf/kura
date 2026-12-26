@@ -45,6 +45,7 @@ kura watch            # live SSE stream of daemon events
 kura wallet list      # manage wallets (also: add | use | remove | show | migrate)
 kura chain list       # manage chains (also: add <id> <rpc> | remove | show)
 kura rpc              # RPC routing: provider + per-chain overrides (also: provider | set | unset)
+kura agents           # a wallet AI agents use without you, on test networks (also: create | stop | start | log | send | sign)
 kura install-shim     # (re)install the qutebrowser userscript
 kura reset            # clear a stuck popup pipeline (add --hard to restart the daemon too)
 ```
@@ -80,7 +81,7 @@ In the all-chains view (`Shift+A`): `j`/`k` move · `enter` expand/collapse a ch
 Mainnet (tier 1, full risk + sim): Ethereum, Base, Arbitrum, BSC, Monad.
 Testnet (tier 2, minimal risk engine): Sepolia, Monad Testnet.
 
-Toggle mainnet/testnet with `n` in the TUI. Add any other EVM chain via the TUI Networks view (`Shift+N` → `a`) or the CLI: `kura chain add <id> <rpc>`. The RPC is validated by calling `eth_chainId`; metadata (name, symbol, explorer, testnet flag) is prompted, then the entry is written to `~/.kura/chains.toml` and reloaded across daemon, TUI, CLI, and popup. Hot chains default to RPC-only capabilities (no HyperSync archive, no Tenderly simulation, no GoPlus risk); native sends and the audit-log activity fallback work out of the box, but inbound transfers and predicted-balance diffs require those services per chain.
+Toggle mainnet/testnet with `n` in the TUI. Add any other EVM chain via the TUI Networks view (`Shift+N` → `a`) or the CLI: `kura chain add <id> <rpc>`. The RPC is validated by calling `eth_chainId`; metadata (name, symbol, explorer, testnet flag) is prompted, then the entry is written to `~/.kura/chains.toml` and reloaded across daemon, TUI, CLI, and popup. With `--yes`, or without a terminal, nothing is asked (`--name`, `--symbol` and `--testnet` set what matters). Hot chains default to RPC-only capabilities (no HyperSync archive, no Tenderly simulation, no GoPlus risk); native sends and the audit-log activity fallback work out of the box, but inbound transfers and predicted-balance diffs require those services per chain.
 
 ## Configuration
 
@@ -128,6 +129,26 @@ kura rpc unset 1
 ```
 
 An override that cannot be resolved (missing keychain item, missing key) is an error, never a silent fallback to a public RPC.
+
+## A wallet for agents
+
+AI agents that build or test an app need a wallet that does not wait for you. `kura agents create` (Touch ID) makes one: a new key of its own, apart from your wallets, that signs without a window.
+
+- **Test networks and local chains only.** The test networks are a fixed list in the code; local chains are the numbers 31337 to 31346. Everything else counts as real and is refused, whatever `chains.toml` or an RPC says.
+- **Signatures too.** Typed data has to name a test network and a contract that exists there, and a bare hash is refused.
+- **You keep the switch.** `kura agents stop` ends it at once and puts the key behind Touch ID, so only you start it again (`kura agents start`). `kura agents log` shows what each agent did.
+- **What an agent sets is signed as it stands:** `nonce`, `maxFeePerGas`, `maxPriorityFeePerGas` and `gasPrice`, so it can replace a transaction that is stuck.
+
+```bash
+anvil --chain-id 31337                                     # a copy of a real network needs a number of its own too
+kura chain add 31337 http://127.0.0.1:8545 --yes
+kura agents send --as my-agent --chain 31337 --to 0x... --data 0x...   # one line of JSON; exit code 1 when refused
+kura agents sign --as my-agent --message "hello"
+```
+
+Any program that runs as you can use this wallet: keep only test coins in it.
+
+Over HTTP (with the `X-Kura-Key` header): `GET /agents` says what there is, `POST /agents/requests` takes `{ agent, kind, chainId, source, payload }`. A refusal has a `reason` for the program and an `error` for the reader. `/requests` stays for your own wallets, with window and Touch ID; an optional `agent` there is shown in the window.
 
 ## qutebrowser integration
 

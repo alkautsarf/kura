@@ -1,4 +1,5 @@
-import { readFile, rename } from "node:fs/promises";
+import { mkdir, readFile, rename, rmdir, stat } from "node:fs/promises";
+import { dirname } from "node:path";
 import { existsSync } from "node:fs";
 import type { ChainCapabilities, KuraChainConfig } from "./types.ts";
 import { PATH_CHAINS } from "./paths.ts";
@@ -152,6 +153,23 @@ export const KNOWN_TESTNETS: KuraChainConfig[] = [
   },
 ];
 
+export type NetworkKind = "test" | "local" | "real";
+
+// The networks on which the agents' wallet may sign: a list in code, so that no
+// file and no RPC makes a test out of a real one. Everything else is real.
+const TEST_NETWORKS = new Set([
+  11155111, 560048, 17000, // Sepolia, Hoodi, Holesky
+  84532, 11155420, 421614, // Base, Optimism and Arbitrum Sepolia
+  80002, 97, 43113, 10143, 16602, // Polygon Amoy, BSC, Avalanche Fuji, Monad, 0G
+  1301, 59141, 534351, 300, 4801, 11142220, 10200, 5042002, // Unichain, Linea, Scroll, ZKsync, World, Celo, Gnosis, Arc
+]);
+// Chains on this machine. Ten, so that several can run side by side.
+export const LOCAL_IDS = { first: 31337, last: 31346 };
+export const isLocalChain = (id: number): boolean => Number.isInteger(id) && id >= LOCAL_IDS.first && id <= LOCAL_IDS.last;
+export function networkKind(id: number): NetworkKind {
+  return isLocalChain(id) ? "local" : TEST_NETWORKS.has(id) ? "test" : "real";
+}
+
 export function isTestnet(chain: KuraChainConfig | undefined): boolean {
   return !!chain?.testnet;
 }
@@ -202,7 +220,7 @@ export async function loadHotChains(path: string = PATH_CHAINS): Promise<KuraCha
   const text = await readFile(path, "utf8");
   const parsed = Bun.TOML.parse(text) as HotLoadFile;
   const entries = parsed.chains ?? [];
-  return entries.map((e) => normalizeHotEntry(e));
+  return entries.filter((e) => Number.isSafeInteger(e.id) && e.id > 0).map((e) => normalizeHotEntry(e));
 }
 
 function normalizeHotEntry(e: HotLoadEntry): KuraChainConfig {
@@ -231,6 +249,8 @@ function normalizeHotEntry(e: HotLoadEntry): KuraChainConfig {
     hyperSyncUrl: e.hyperSyncUrl ?? e.hypersync_url ?? base.hyperSyncUrl,
     alchemyNetwork: e.alchemyNetwork ?? e.alchemy_network ?? base.alchemyNetwork,
     capabilities: { ...base.capabilities, ...(e.capabilities ?? {}) },
+    // What is on a chain of this machine is worth nothing.
+    ...(isLocalChain(e.id) ? { testnet: true } : {}),
   };
 }
 
@@ -281,7 +301,7 @@ export async function validateRpc(rpcUrl: string, expectedId?: number): Promise<
 }
 
 function escapeToml(s: string): string {
-  return s.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+  return JSON.stringify(s).slice(1, -1).replaceAll("\x7f", "\\u007f");
 }
 
 export async function writeHotChains(chains: KuraChainConfig[], path: string = PATH_CHAINS): Promise<void> {
@@ -304,8 +324,50 @@ export async function writeHotChains(chains: KuraChainConfig[], path: string = P
     lines.push(`contractSource = "${c.capabilities.contractSource}"`);
     lines.push("");
   }
-  const tmp = `${path}.tmp`;
+  const tmp = `${path}.${process.pid}.tmp`;
   await Bun.write(tmp, lines.join("\n"));
   await rename(tmp, path);
   await reloadHotChains(path);
+}
+
+const LOCK_MS = 5_000;
+const old = (dir: string) => stat(dir).then((s) => Date.now() - s.mtimeMs > LOCK_MS, () => false);
+const which = (dir: string) => stat(dir).then((s) => s.ino, () => 0);
+async function taken(dir: string): Promise<boolean> {
+  try {
+    await mkdir(dir);
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+    return false;
+  }
+}
+
+// Reads, changes and writes in one go: several agents may add their chains at
+// the same moment.
+export async function changeHotChains(change: (chains: KuraChainConfig[]) => KuraChainConfig[], path: string = PATH_CHAINS): Promise<void> {
+  const lock = `${path}.lock`;
+  await mkdir(dirname(path), { recursive: true });
+  for (;;) {
+    while (!(await taken(lock))) {
+      // Left behind by one that was stopped in the middle. Only one at a time
+      // clears it, and looks again first: it may be somebody else's by now.
+      const clearing = `${lock}.clear`;
+      if (await old(clearing)) await rmdir(clearing).catch(() => {});
+      if ((await old(lock)) && (await taken(clearing))) {
+        if (await old(lock)) await rmdir(lock).catch(() => {});
+        await rmdir(clearing).catch(() => {});
+      }
+      await Bun.sleep(30);
+    }
+    const mine = await which(lock);
+    try {
+      const next = change(await loadHotChains(path));
+      // Held up for so long that another one took over: read it anew.
+      if (!mine || (await which(lock)) !== mine) continue;
+      return await writeHotChains(next, path);
+    } finally {
+      if (mine && (await which(lock)) === mine) await rmdir(lock).catch(() => {});
+    }
+  }
 }

@@ -161,6 +161,16 @@ export async function requireBiometry(reason: string): Promise<boolean> {
     // rather than hard-fail, otherwise dev flows without the Swift binary stop working.
     return true;
   }
+  return touched(reason);
+}
+
+// The same, for what must not happen without the user: no Touch ID, no yes.
+export async function requireTouchId(reason: string): Promise<boolean> {
+  if (!signerBin) throw new KeychainError("this needs Touch ID, and the kura-signer helper is not installed");
+  return touched(reason);
+}
+
+async function touched(reason: string): Promise<boolean> {
   const { code, stderr } = await runSigner(["auth", "-m", reason]);
   if (code === 0) return true;
   if (code === 2) return false;
@@ -228,6 +238,44 @@ export async function deleteWalletKey(name: string, reason?: string): Promise<vo
     return;
   }
   await deletePassword(walletService(name), WALLET_ACCOUNT);
+}
+
+// The key of the agents' wallet, kept under its address. The service has a form
+// walletService() never makes, so no name of a wallet leads to it. `security`
+// reads it without asking: that is what the agents' wallet is for.
+const SVC_AGENTS = "kura-agents";
+
+export async function readAgentsKey(address: string): Promise<`0x${string}` | null> {
+  const key = await readPassword(SVC_AGENTS, address);
+  if (key === null) return null;
+  if (!/^0x[0-9a-f]{64}$/.test(key)) throw new KeychainError("the key of the agents' wallet cannot be read");
+  return key as `0x${string}`;
+}
+
+// Over stdin, where no other program sees it. Replaces nothing.
+export async function writeAgentsKey(address: string, key: `0x${string}`): Promise<void> {
+  const { stderr, code } = await runSecurity(["-i"], `add-generic-password -s ${SVC_AGENTS} -a ${address} -l "kura wallet of the agents" -w ${key}\n`);
+  if (code !== 0 || stderr.trim()) throw new KeychainError(`security write failed: ${stderr.trim()}`, code);
+}
+
+// While the agents' wallet is stopped its key lies where the user's own keys do:
+// only kura-signer reads it, and only after Touch ID. So only he starts it again.
+const parked = (address: string) => `agents.${address}`;
+
+export async function parkAgentsKey(address: string): Promise<void> {
+  const key = await readAgentsKey(address);
+  if (!key) return;
+  if (!signerBin) throw new KeychainError("the kura-signer helper is not installed");
+  // What lies there from an earlier stop is the same key.
+  if (!(await walletExists(parked(address)))) await writeWalletKey(parked(address), key);
+  if (!(await walletExists(parked(address)))) throw new KeychainError("the key could not be put behind Touch ID");
+  await deletePassword(SVC_AGENTS, address);
+}
+
+// Null when it is not there.
+export async function parkedAgentsKey(address: string, reason: string): Promise<string | null> {
+  if (!signerBin) throw new KeychainError("this needs Touch ID, and the kura-signer helper is not installed");
+  return readWalletKey(parked(address), reason);
 }
 
 export async function readAlchemyKey(): Promise<string> {

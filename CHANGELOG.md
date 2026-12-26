@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-26
+
+### Added
+- A wallet for AI agents, on test networks and local chains only. `kura agents create` (Touch ID) makes it with a new key of its own; agents then send and sign with it without a window. `kura agents`, `stop`, `start` and `log` show and control it, `send` and `sign` answer with one line of JSON.
+- `GET /agents` and `POST /agents/requests` for programs. A refusal has a `reason` for the program and an `error` for the reader.
+- A request to `/requests` can name the agent that asks. The window and Touch ID show it.
+- `kura chain add` takes `--name`, `--symbol` and `--testnet`, and asks nothing with `--yes` or without a terminal, for test networks and local chains.
+
+### Changed
+- The TUI asks for balances and history only while it is looked at, seldom when no key was pressed for ten minutes, and at once when it comes back. When the numbers are older than two minutes it says from when they are.
+- The daemon picks up a change of `chains.toml` by itself.
+- The name `agents` is kept for the agents' wallet.
+- Before a transaction or a signature is made, the key has to belong to the address of the wallet, and the finished transaction has to be the one that was asked for.
+
 ## [0.2.6] - 2026-12-26
 
 ### Changed
@@ -168,6 +182,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `encodeErc20Transfer(to, amount)` extracted to `core/decode-tx.ts`; CLI and TUI now share one ERC20 transfer encoder.
 - `DEFAULT_HOT_CAPABILITIES` constant + `mergeChains(hot)` helper added to `core/chains.ts` so CLI and TUI add flows can't drift on capability defaults.
 
+[0.3.0]: https://github.com/alkautsarf/kura/releases/tag/v0.3.0
 [0.2.6]: https://github.com/alkautsarf/kura/releases/tag/v0.2.6
 [0.2.5]: https://github.com/alkautsarf/kura/releases/tag/v0.2.5
 [0.2.4]: https://github.com/alkautsarf/kura/releases/tag/v0.2.4

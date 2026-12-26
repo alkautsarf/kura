@@ -383,7 +383,8 @@ function NormalView(props: NormalViewProps) {
   // The rows around a message. The site's name and the findings can wrap.
   const around = () => {
     const rows = (text: string, beside: number) => wrapLines(text, Math.max(10, size().width - 2 - beside)).length;
-    return 12 + rows(props.source, 8) + props.risk.findings.reduce((sum, f) => sum + rows(f.message, 14 + f.id.length), 0);
+    const { agent } = props.detail.request;
+    return 12 + rows(props.source, 8) + (agent ? rows(`asked for by the agent ${agent}`, 8) : 0) + props.risk.findings.reduce((sum, f) => sum + rows(f.message, 14 + f.id.length), 0);
   };
   return (
     <box flexDirection="column" paddingLeft={1} paddingRight={1} paddingBottom={1} width="100%" height="100%">
@@ -411,6 +412,12 @@ function NormalView(props: NormalViewProps) {
         <text fg={COLORS.label}>source  </text>
         <text fg={COLORS.accent}>{props.source}</text>
       </box>
+      <Show when={props.detail.request.agent}>
+        <box flexDirection="row" flexShrink={0}>
+          <text fg={COLORS.label}>agent   </text>
+          <text fg={COLORS.value}>{`asked for by the agent ${props.detail.request.agent}`}</text>
+        </box>
+      </Show>
 
       <Show when={props.view === "outcome"}>
         <OutcomeView
