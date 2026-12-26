@@ -79,8 +79,9 @@ const BEHIND_S = 30;
 const COMPARE_MS = 700;
 // The same by the clock, for one that has nothing to compare with.
 const STALE_S = 120;
-// A block from the future says nothing about how fresh an address is.
-const AHEAD_S = 60;
+// A block from the future says nothing about how fresh an address is. Less than
+// BEHIND_S, so that one a little ahead makes no other one look old.
+const AHEAD_S = 15;
 
 interface Seen { route: RpcRoute; id?: number; time?: number; err?: Error }
 async function see(route: RpcRoute): Promise<Seen> {

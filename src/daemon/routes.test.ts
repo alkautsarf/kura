@@ -83,10 +83,17 @@ describe("the address a transaction goes to", () => {
     serves(FIRST, ARB, { eth_getBlockByNumber: () => block(-3_600) });
     serves(SECOND, ARB, now);
     expect((await chosen())[0]).toBe("PublicNode");
+    // One that is a little ahead makes the other no old one.
+    serves(FIRST, ARB, { eth_getBlockByNumber: () => block(-14) });
+    serves(SECOND, ARB, { eth_getBlockByNumber: () => block(12) });
+    expect((await chooseRoutes(getKnownChain(ARB)!)).fresh.map(by)).toEqual(["Offchain Labs", "PublicNode"]);
     // A clock that is slow makes no old address the better one.
     serves(FIRST, ARB, { eth_getBlockByNumber: () => block(-90) });
     serves(SECOND, ARB, { eth_getBlockByNumber: () => block(210) });
     expect((await chosen())[0]).toBe("Offchain Labs");
+    serves(FIRST, ARB, { eth_getBlockByNumber: () => block(25) });
+    serves(SECOND, ARB, { eth_getBlockByNumber: () => block(-50) });
+    expect((await chosen())[0]).toBe("PublicNode");
   });
   test("is never one of another network", async () => {
     serves(FIRST, 1, now);
@@ -332,11 +339,30 @@ describe("a send", () => {
     serves(SECOND, ARB, { ...now, ...dear });
     expect((await send()).txHash).toBeDefined();
   });
+  test("is looked at in the bytes that are signed", async () => {
+    const good = { type: "0x2", chainId: "0xa4b1", nonce: `0x${count.toString(16)}`, gas: "0x5208", maxFeePerGas: "0x20", maxPriorityFeePerGas: "0x1", to: TO, input: "0x" };
+    serves(SECOND, ARB, now);
+    for (const odd of [{ type: "0x0", gasPrice: "0x9184e72a000" }, { nonce: "0x9999" }]) {
+      serves(FIRST, ARB, { ...now, eth_fillTransaction: ([tx]) => ({ raw: "0x", tx: { ...good, value: tx.value, ...odd } }) });
+      await send();
+      for (const raw of chain.sent) {
+        const tx = parseTransaction(raw);
+        expect(tx.nonce).toBe(count);
+        expect((tx.maxFeePerGas ?? tx.gasPrice)! < 1_000_000_000n).toBe(true);
+      }
+      chain.sent.length = 0;
+      count += 10;
+    }
+  });
   test("with a dear fee goes out when nobody else can be asked", async () => {
     // 21000 gas at 1000 gwei: above the first amount, far below the second.
     const dear = { eth_getBlockByNumber: () => ({ ...block(0), baseFeePerGas: "0xe8d4a51000" }), eth_gasPrice: () => "0xe8d4a51000" };
     serves(FIRST, ARB, { ...now, ...dear });
-    serves(SECOND, ARB, down);
+    // Behind, with a price from before: no word on it.
+    serves(SECOND, ARB, { eth_getBlockByNumber: () => block(600) });
+    expect((await send()).txHash).toBeDefined();
+    count++;
+    web.hosts[SECOND] = () => new Response("", { status: 503 });
     expect((await send()).txHash).toBeDefined();
   });
   test("asks no address that is behind for a second word", async () => {

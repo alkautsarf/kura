@@ -1,4 +1,4 @@
-import { TransactionNotFoundError, createPublicClient, createWalletClient, formatUnits, http, keccak256, parseEther, type Hex, type Address } from "viem";
+import { TransactionNotFoundError, createPublicClient, createWalletClient, formatUnits, http, keccak256, parseEther, parseTransaction, serializeTransaction, type Hex, type Address } from "viem";
 import { privateKeyToAccount, type PrivateKeyAccount } from "viem/accounts";
 import { getKnownChain, isLocalChain } from "./chains.ts";
 import { refreshRpcSettings } from "./providers.ts";
@@ -294,11 +294,15 @@ export async function sendFrom(
         account: {
           ...account,
           signTransaction: async (tx, options) => {
-            // viem lets the RPC fill in what is missing. What was asked for stays.
-            if (tx.chainId !== chain.id || tx.to?.toLowerCase() !== wanted.to || (tx.data ?? "0x").toLowerCase() !== wanted.data || (tx.value ?? 0n) !== wanted.value) {
+            // viem lets the RPC fill in what is missing. What was asked for stays:
+            // looked at in the bytes that are signed, where each thing is said once.
+            const real = parseTransaction(serializeTransaction(tx as never)) as { type?: string; chainId?: number; to?: string | null; data?: Hex; value?: bigint; nonce?: number; gas?: bigint; maxFeePerGas?: bigint; gasPrice?: bigint };
+            const number = input.nonce ?? next?.nonce;
+            if (real.chainId !== chain.id || (real.to?.toLowerCase() || undefined) !== wanted.to || (real.data ?? "0x").toLowerCase() !== wanted.data || (real.value ?? 0n) !== wanted.value
+              || (number !== undefined && (real.nonce ?? 0) !== number) || !["legacy", "eip2930", "eip1559"].includes(real.type ?? "")) {
               throw new Error(`the RPC of ${chain.name} answers with another transaction`);
             }
-            if (chain.publicRpcs?.some((r) => r.url === url)) await checkFee(chain, tx as never, routes.fresh.filter((u) => u !== url));
+            if (chain.publicRpcs?.some((r) => r.url === url)) await checkFee(chain, real, routes.fresh.filter((u) => u !== url));
             await claimOrThrow(guard);
             const raw = await account.signTransaction(tx, options);
             sent = { raw: raw as Hex, hash: keccak256(raw as Hex), nonce: Number(tx.nonce) };
