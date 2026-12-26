@@ -32,13 +32,15 @@ export function ConnectionsView(props: ViewProps & { onClose: () => void }) {
   const list = () => data.latest?.list ?? [];
   const [selected, setSelected] = createSignal(0);
   const [asking, setAsking] = createSignal(false);
+  // `busy`: with all of them. `one`: with a single one, which holds up nothing else.
   const [busy, setBusy] = createSignal("");
+  let one = false;
   const [error, setError] = createSignal("");
   const [said, say] = createSaid();
 
-  async function disconnect(sites: Site[]): Promise<void> {
+  async function disconnect(sites: Site[], all = false): Promise<void> {
     setError("");
-    setBusy("Disconnecting");
+    if (all) setBusy("Disconnecting"); else one = true;
     try {
       for (const { origin } of sites) await del(`/connections?origin=${encodeURIComponent(origin)}`);
       say(sites.length === 1 ? `disconnected ${siteName(sites[0]!.origin)}` : `disconnected ${sites.length} sites`);
@@ -47,14 +49,13 @@ export function ConnectionsView(props: ViewProps & { onClose: () => void }) {
     }
     await refetch();
     setSelected((n) => Math.max(0, Math.min(list().length - 1, n)));
-    setAsking(false);
-    setBusy("");
+    if (all) { setAsking(false); setBusy(""); } else one = false;
   }
 
   useKeyboard((key) => {
     if (asking()) {
       if (busy()) return;
-      if (key.name === "y") void disconnect(list());
+      if (key.name === "y") void disconnect(list(), true);
       else if (key.name === "n" || key.name === "escape") setAsking(false);
       return;
     }
@@ -64,7 +65,7 @@ export function ConnectionsView(props: ViewProps & { onClose: () => void }) {
     if (key.name === "j" || key.name === "down") { setError(""); setSelected((s) => Math.min(sites.length - 1, s + 1)); }
     else if (key.name === "k" || key.name === "up") { setError(""); setSelected((s) => Math.max(0, s - 1)); }
     else if (key.name === "d" && key.shift) setAsking(true);
-    else if (key.name === "d" && !busy()) void disconnect([sites[selected()]!]);
+    else if (key.name === "d" && !one) void disconnect([sites[selected()]!]);
   });
 
   const canvas = createMemo(() => paintSites(props.look, { ...props.place, toast: said() || props.place.toast }, {

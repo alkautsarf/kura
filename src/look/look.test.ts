@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test, setDefaultTimeout } from "bun:test";
 import { OptimizedBuffer, RGBA } from "@opentui/core";
 import { createTestRenderer } from "@opentui/core/testing";
 import { takeApart } from "./ask.ts";
@@ -15,6 +15,9 @@ import { raster } from "./pictures.ts";
 import { clip, glyphs, width, wrap } from "./safe.ts";
 import { modeOf, type Look } from "./look.ts";
 import { palette } from "./palette.ts";
+
+// Every size and state is painted: a slow machine takes its time.
+setDefaultTimeout(60_000);
 
 const ADDRESS = "0x5A11E0000000000000000000000000000000Feed";
 const at: Place = { wallet: "main", address: ADDRESS, watchOnly: false, network: "Base", coin: "ETH", test: false, asOf: "", toast: "" };

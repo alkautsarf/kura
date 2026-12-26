@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.1] - 2026-12-27
+
+### Fixed
+- The question whether to disconnect all sites stays until it is answered, also while another site is being disconnected.
+- A few rare signs that terminals draw in different widths are written out as their number.
+
 ## [0.5.0] - 2026-12-27
 
 ### Added
@@ -229,6 +235,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `encodeErc20Transfer(to, amount)` extracted to `core/decode-tx.ts`; CLI and TUI now share one ERC20 transfer encoder.
 - `DEFAULT_HOT_CAPABILITIES` constant + `mergeChains(hot)` helper added to `core/chains.ts` so CLI and TUI add flows can't drift on capability defaults.
 
+[0.5.1]: https://github.com/alkautsarf/kura/releases/tag/v0.5.1
 [0.5.0]: https://github.com/alkautsarf/kura/releases/tag/v0.5.0
 [0.4.2]: https://github.com/alkautsarf/kura/releases/tag/v0.4.2
 [0.4.1]: https://github.com/alkautsarf/kura/releases/tag/v0.4.1

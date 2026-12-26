@@ -1,7 +1,7 @@
 // The keys of home, the history, one transaction and all networks, in the whole app
 // against an invented daemon.
 import { afterAll, afterEach, beforeAll, beforeEach, expect, test } from "bun:test";
-import { until, wallets } from "../testing/stand-ins.ts";
+import { settle, until, wallets } from "../testing/stand-ins.ts";
 import { testRender } from "@opentui/solid";
 import type { WalletProfile } from "../core/types.ts";
 import { forgetClient } from "./api.ts";
@@ -38,7 +38,8 @@ beforeAll(() => {
   globalThis.fetch = daemon as typeof fetch;
   Bun.spawn = ((options: { cmd: string[] }) => { let said = ""; spawned.push(options.cmd.join(" ")); return { exited: Promise.resolve(0), stdin: { write: (s: string) => { said += s; }, end: () => spawned.push(said) } }; }) as unknown as typeof Bun.spawn;
 });
-afterAll(() => { globalThis.fetch = realFetch; Bun.spawn = realSpawn; forgetClient(); });
+// The app writes down which wallet he took last: the next file starts from the first one.
+afterAll(async () => { globalThis.fetch = realFetch; Bun.spawn = realSpawn; forgetClient(); await settle(); });
 
 let open: Awaited<ReturnType<typeof testRender>> | undefined;
 beforeEach(() => { asked = []; spawned = []; down = new Set(); noTests = false; wait = undefined; });

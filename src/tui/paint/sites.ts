@@ -9,7 +9,7 @@ export interface SitesState { list: Site[]; loaded: boolean; failed?: string; on
 const SITES: Keys = [["j k", "Move"], ["d", "Disconnect"], ["D", "Disconnect all"], ["esc", "Back"]];
 
 export const disconnectAll = (n: number, told: { error?: string; busy?: string }): Form => ({
-  title: `Disconnect all ${n} sites?`, ...told, about: "Each has to ask again before it sees a wallet. What a site was allowed to take it can still take.",
+  title: n === 1 ? "Disconnect this site?" : `Disconnect all ${n} sites?`, ...told, about: "Each has to ask again before it sees a wallet. What a site was allowed to take it can still take.",
   answers: [{ k: "y", does: "Disconnect all", usual: false }, { k: "n", does: "Keep them", usual: true }],
 });
 

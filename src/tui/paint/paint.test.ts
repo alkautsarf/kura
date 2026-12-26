@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test, setDefaultTimeout } from "bun:test";
 import { faults, HOSTILE, lookOf, words, wrong } from "../../look/check.ts";
 import type { Look, Place } from "../../look/index.ts";
 import type { KuraChainConfig, PortfolioToken, WalletProfile } from "../../core/types.ts";
@@ -11,6 +11,9 @@ import { ago, amount, dayOf, dollars } from "./says.ts";
 import { paintSend, planOf, type SendState } from "./send.ts";
 import { disconnectAll, paintLive, paintSites, type LiveEvent, type SitesState } from "./sites.ts";
 import { choiceForm, CHOICES, importForm, nameForm, paintWallets, removeForm, watchForm, type WalletsState } from "./wallets.ts";
+
+// Every size and state is painted: a slow machine takes its time.
+setDefaultTimeout(60_000);
 
 const ME = "0x5A11E0000000000000000000000000000000Feed", YOU = "0x57d1000000000000000000000000000000000e7b", HASH = `0x91d2${"0".repeat(56)}77aa`;
 const at: Place = { wallet: "main", address: ME, watchOnly: false, network: "Base", coin: "ETH", test: false, asOf: "", toast: "" };

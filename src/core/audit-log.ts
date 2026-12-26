@@ -1,4 +1,4 @@
-import { appendFile, readFile, chmod } from "node:fs/promises";
+import { appendFile, readFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import type { AuditEvent } from "./types.ts";
 import { PATH_AUDIT } from "./paths.ts";
@@ -6,10 +6,7 @@ import { ensureKuraHome } from "./config.ts";
 
 export async function appendAudit(event: AuditEvent, path: string = PATH_AUDIT): Promise<void> {
   await ensureKuraHome();
-  const line = JSON.stringify(event) + "\n";
-  const fresh = !existsSync(path);
-  await appendFile(path, line);
-  if (fresh) await chmod(path, 0o600);
+  await appendFile(path, JSON.stringify(event) + "\n", { mode: 0o600 });
 }
 
 export async function logAudit(

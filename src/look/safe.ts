@@ -8,8 +8,8 @@ import { showInvisible, writtenOut } from "../core/message.ts";
 export interface Glyph { ch: string; w: 1 | 2 }
 
 const PLAIN = /^[\x20-\x7e]*$/;
-// Terminals do not agree how wide these are, or join them with what follows.
-const UNSURE = /[\p{C}\p{Z}\p{M}\u0d4e\u0e33\u0eb3\u1100-\u11ff\ua960-\ua97f\ud7b0-\ud7ff\u203c\u2049\u2622\u2623\u269b\u26a0\u26d1\u2760-\u2767\u{16ff0}-\u{16fff}\u{1f6d8}\u{1fa8a}\u{1fa8e}\u{1fac8}\u{1facd}\u{1faea}\u{1faef}]/u;
+// Terminals, and versions of Bun, do not agree how wide these are, or join them with what follows.
+const UNSURE = /[\p{C}\p{Z}\p{M}\u0d4e\u0e33\u0eb3\u1100-\u11ff\ua960-\ua97f\ud7b0-\ud7ff\u203c\u2049\u2622\u2623\u269b\u26a0\u26d1\u2630-\u2637\u268a-\u268f\u2760-\u2767\u31e4\u31e5\u4dc0-\u4dff\u{16ff0}-\u{16fff}\u{1f6d8}\u{1fa8a}\u{1fa8e}\u{1fac8}\u{1facd}\u{1faea}\u{1faef}]/u;
 // Beyond the first 65536 characters only these have one width everywhere.
 const FAR = /[\p{Emoji_Presentation}\p{Script=Han}]/u;
 // Accents belong to the letter before them. A pile of them does not.

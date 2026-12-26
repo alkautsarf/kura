@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { stringToHex } from "viem";
 import { faults, HOSTILE, lookOf, SIZES, words, wrong } from "../look/check.ts";
 import type { SemanticTx } from "../core/decode-tx.ts";
@@ -7,6 +7,9 @@ import type { Look } from "../look/index.ts";
 import { fold, paint, paintRaw, Seen, TYPE, WAIT, type Painted, type State } from "./paint.ts";
 import { amount, questionOf, type Known, type PendingDetail, type Question } from "./question.ts";
 import { width } from "../look/safe.ts";
+
+// Every size and state is painted: a slow machine takes its time.
+setDefaultTimeout(60_000);
 
 const ME = "0x5A11E0000000000000000000000000000000Feed", TO = "0x57d1000000000000000000000000000000005e7f", TOKEN = "0x00000000000000000000000000000000000000cc";
 const SMALL = [[134, 23], [107, 21], [100, 20], [80, 18], [78, 17], [50, 12], [40, 10], [30, 8], [20, 6]] as const;

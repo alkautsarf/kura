@@ -268,8 +268,7 @@ test("wallets: watch, use, remove, and remove with the key", async () => {
   await s.type("n");
   expect(await getWallet("ledger")).not.toBeNull();
   await s.type("dy");
-  await until(async () => !(await getWallet("ledger")), "gone");
-  expect((await getConfig()).defaultWallet).toBe("main");
+  await until(async () => !(await getWallet("ledger")) && (await getConfig()).defaultWallet === "main", "gone, and main is in use again");
   // Without the key: it stays. With it: it goes.
   const keys = onDisk();
   await s.says("removed ledger");
@@ -339,8 +338,11 @@ test("sites: disconnect one, and all only after a question", async () => {
   await s.esc();
   expect([closed, Object.keys(await listSessions()).length]).toEqual([0, 2]);
   await s.type("d");
-  await until(async () => !(SITE in (await listSessions())), "disconnected");
+  // Asked while the other one still goes: the question comes, and stays.
   s.t.mockInput.pressKey("d", { shift: true });
+  await until(async () => !(SITE in (await listSessions())), "disconnected");
+  await Bun.sleep(300);
+  await s.says("Disconnect this site?");
   await s.type("y");
   await s.says("No site is connected.");
   expect(await listSessions()).toEqual({});

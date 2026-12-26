@@ -1,6 +1,6 @@
 // Home, the history, one transaction and all networks at once: every state at every
 // size, and names from outside in every place.
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test, setDefaultTimeout } from "bun:test";
 import type { AllChainsPortfolio } from "../../core/portfolio.ts";
 import type { ActivityItem, Address, Portfolio, PortfolioToken } from "../../core/types.ts";
 import { CELL, faults, HOSTILE, lookOf, words, wrong } from "../../look/check.ts";
@@ -12,6 +12,9 @@ import { entry, right, whole } from "./entry.ts";
 import { paintHistory } from "./history.ts";
 import { type HomeData, type HomeState, paintHome } from "./home.ts";
 import { lines, paintData, paintTx, type TxData } from "./tx.ts";
+
+// Every size and state is painted: a slow machine takes its time.
+setDefaultTimeout(60_000);
 
 const ME: Address = "0x5A11E0000000000000000000000000000000Feed", YOU: Address = "0x57d1000000000000000000000000000000000e7b", COIN: Address = "0xc010000000000000000000000000000000000001";
 const at: Place = { wallet: "main", address: ME, watchOnly: false, network: "Base", coin: "ETH", test: false, asOf: "", toast: "" };

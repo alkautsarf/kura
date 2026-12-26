@@ -292,12 +292,13 @@ writeFileSync(join(home, "rpc.toml"), `[overrides]\n"1" = "https://chain.test/1"
 export interface Answer { decision?: string; txHash?: Hex; signature?: Hex; accounts?: string[]; error?: string }
 
 let daemon: Promise<{ base: string; init: RequestInit }> | undefined;
+let at = 0;
 // The daemon's own server on a port the system picks, shared by all tests.
 export function startDaemon(): Promise<{ base: string; init: RequestInit }> {
   daemon ??= (async () => {
     const { start } = await import("../daemon/server.ts");
     const { port, scheme, host } = await start();
-    writeConfig(port);
+    writeConfig(at = port);
     const secret = readFileSync(join(home, "secret"), "utf8").trim();
     return { base: `${scheme}://${host}:${port}`, init: { headers: { "X-Kura-Key": secret }, tls: { rejectUnauthorized: false } } as RequestInit };
   })();
@@ -388,5 +389,7 @@ export async function settle(): Promise<void> {
   flagged.clear();
   rmSync(touchLog, { force: true });
   rmSync(join(home, "audit.jsonl"), { force: true });
+  // Also what a test of the wallet's own screens chose.
+  writeConfig(at);
   writeState();
 }
