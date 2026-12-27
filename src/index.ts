@@ -44,6 +44,11 @@ async function main() {
       return runCli(args);
     }
 
+    case "skill":
+      // For agents: how to use this kura.
+      console.log((await import("./skill.md", { with: { type: "text" } })).default.trimEnd());
+      return;
+
     case "--version":
     case "-v":
       console.log(`kura ${VERSION}`);
@@ -67,6 +72,7 @@ Usage:
   kura chain                 manage chains (list / add / remove / show)
   kura agents                wallets agents use without you, on test networks (create / stop / start / log / send / sign)
                              and with real money within a limit you set (money / limit / close / out)
+  kura skill                 the guide for AI agents: which wallet, how, and what a no means
   kura rpc                   RPC routing: provider (auto/ankr/alchemy) + per-chain URL overrides, live
   kura install-shim          (re)install qutebrowser userscript
   kura daemon                run as background daemon

@@ -47,6 +47,7 @@ kura chain list       # manage chains (also: add <id> <rpc> | remove | show)
 kura rpc              # RPC routing: provider + per-chain overrides (also: provider | set | unset)
 kura agents           # wallets AI agents use without you, on test networks (also: create | stop | start | log | send | sign)
 kura agents money     # and with real money, within a limit you set (also: limit | close | out)
+kura skill            # the guide for AI agents, for this version
 kura install-shim     # (re)install the qutebrowser userscript
 kura reset            # clear a stuck popup pipeline (add --hard to restart the daemon too)
 ```
@@ -150,6 +151,8 @@ kura rpc unset 1
 An override that cannot be resolved (missing keychain item, missing key) is an error, never a silent fallback to a public RPC.
 
 ## A wallet for agents
+
+`kura skill` prints a guide for agents, always the one of the installed version: which wallet to use, how to send and sign, and what to do after a no. To let an agent know of it, a skill or instruction of one line is enough: "Before using the wallet, run `kura skill` and follow it."
 
 AI agents that build or test an app need a wallet that does not wait for you. `kura agents create` (Touch ID) makes one: a new key of its own, apart from your wallets, that signs without a window.
 
