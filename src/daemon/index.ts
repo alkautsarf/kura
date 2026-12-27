@@ -1,5 +1,7 @@
+import { lookAgain, noticeStop } from "./money.ts";
 import { start } from "./server.ts";
 import { reloadHotChains } from "../core/chains.ts";
+import { waitForLock } from "../core/money/lock.ts";
 
 export async function run(): Promise<void> {
   await reloadHotChains();
@@ -9,6 +11,8 @@ export async function run(): Promise<void> {
     console.log(`csp-strip proxy listening on http://${handle.proxy.host}:${handle.proxy.port} for ${handle.proxy.domains.join(", ")}`);
   }
   console.log(`pid ${process.pid}`);
+  // The agents' real money belongs to one daemon at a time.
+  waitForLock(() => { lookAgain(); void noticeStop(); });
   const shutdown = async (signal: string) => {
     console.log(`\nreceived ${signal}, stopping daemon`);
     await handle.stop();

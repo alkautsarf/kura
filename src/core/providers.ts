@@ -237,8 +237,8 @@ export function redactUrl(url: string): string {
 // provider = alchemy.
 // ---------------------------------------------------------------------------
 
-export async function ankrAdvanced<T>(method: string, params: Record<string, unknown>, timeoutMs = 8_000): Promise<T> {
-  const key = await getAnkrKey();
+export async function ankrAdvanced<T>(method: string, params: Record<string, unknown>, timeoutMs = 8_000, own?: string): Promise<T> {
+  const key = own ?? (await getAnkrKey());
   if (!key) throw new Error("no ankr key");
   const resp = await fetch(`https://rpc.ankr.com/multichain/${key}`, {
     method: "POST",

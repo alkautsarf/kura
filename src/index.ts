@@ -65,7 +65,8 @@ Usage:
   kura watch                 stream daemon SSE events
   kura wallet                manage wallets (list / add / use / remove / show)
   kura chain                 manage chains (list / add / remove / show)
-  kura agents                the wallet agents use without you, on test networks (create / stop / start / log / send / sign)
+  kura agents                wallets agents use without you, on test networks (create / stop / start / log / send / sign)
+                             and with real money within a limit you set (money / limit / close / out)
   kura rpc                   RPC routing: provider (auto/ankr/alchemy) + per-chain URL overrides, live
   kura install-shim          (re)install qutebrowser userscript
   kura daemon                run as background daemon

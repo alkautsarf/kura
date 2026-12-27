@@ -239,7 +239,7 @@ export async function isKnown(hash: Hex, urls: string[], { twice = false } = {})
 
 // It was signed and handed over, and no hash came back. Looks it up, and hands
 // the same transaction to the next address, which can never send it twice.
-async function handOver(err: unknown, raw: Hex, hash: Hex, network: string, urls: string[]): Promise<Hex> {
+export async function handOver(err: unknown, raw: Hex, hash: Hex, network: string, urls: string[]): Promise<Hex> {
   if (has(err) || (await isKnown(hash, urls))) return hash;
   const said = [howItSaid(err)];
   if (said[0] === "no") throw err;
@@ -266,13 +266,13 @@ export class Unclear extends Error {
   }
 }
 
-// Signs exactly this transaction and sends it. `signed` hears its hash and its
-// number before it goes out.
+// Signs exactly this transaction and sends it. `signed` hears its hash, its
+// number and its bytes before it goes out.
 export async function sendFrom(
   account: PrivateKeyAccount,
   input: Transaction,
   guard: SignGuard,
-  { rpcUrl, others = [], fresh = [], timeout = 5_000, retries = 2, signed }: { rpcUrl?: string; others?: string[]; fresh?: string[]; timeout?: number; retries?: number; signed?: (hash: Hex, nonce: number) => void } = {},
+  { rpcUrl, others = [], fresh = [], timeout = 5_000, retries = 2, signed }: { rpcUrl?: string; others?: string[]; fresh?: string[]; timeout?: number; retries?: number; signed?: (hash: Hex, nonce: number, raw: Hex) => void } = {},
 ): Promise<Hex> {
   await refreshRpcSettings({ now: true });
   const chain = getKnownChain(input.chainId);
@@ -307,7 +307,7 @@ export async function sendFrom(
             const raw = await account.signTransaction(tx, options);
             sent = { raw: raw as Hex, hash: keccak256(raw as Hex), nonce: Number(tx.nonce) };
             remember(chain.id, account.address, sent);
-            signed?.(sent.hash, sent.nonce);
+            signed?.(sent.hash, sent.nonce, sent.raw);
             return raw;
           },
         },
@@ -326,6 +326,8 @@ export async function sendFrom(
         maxPriorityFeePerGas: input.maxPriorityFeePerGas ? BigInt(input.maxPriorityFeePerGas) : undefined,
         gasPrice: input.gasPrice ? BigInt(input.gasPrice) : undefined,
         nonce: input.nonce ?? next?.nonce,
+        // With everything said, viem lets no RPC fill in anything.
+        ...(input.gas && input.maxFeePerGas && input.maxPriorityFeePerGas && input.nonce !== undefined ? { chainId: chain.id } : {}),
       } as never);
       // It comes behind others that this address may not have: the ones that do
       // get it too.

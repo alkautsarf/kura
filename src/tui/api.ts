@@ -38,10 +38,11 @@ export async function getSignal<T>(path: string, signal: AbortSignal): Promise<T
   return resp.json() as Promise<T>;
 }
 
-export async function post<T>(path: string, body: unknown): Promise<T> {
+export async function post<T>(path: string, body: unknown, more: RequestInit = {}): Promise<T> {
   const c = await client();
   const resp = await fetch(`${c.base}${path}`, {
     ...tlsOpts,
+    ...more,
     method: "POST",
     headers: { "X-Kura-Key": c.secret, "Content-Type": "application/json" },
     body: JSON.stringify(body),

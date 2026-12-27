@@ -18,8 +18,9 @@ export async function run(argv: string[]): Promise<void> {
   // what to do when daemon is unreachable (soft reset surfaces the error and
   // suggests --hard; --hard restarts via launchctl regardless).
   const NO_DAEMON_NEEDED = new Set(["init", "daemon", "popup", "proxy", "wallet", "chain", "reset", "rpc"]);
-  // The switch of the agents' wallet works without the daemon too.
-  const alone = cmd === "agents" && ["create", "stop", "start", "log"].includes(rest[0] ?? "");
+  // The switch of the agents' wallets works without the daemon too, and `limit off`
+  // says what to do then.
+  const alone = cmd === "agents" && (["create", "stop", "start", "log"].includes(rest[0] ?? "") || (rest[0] === "limit" && rest.includes("off")));
   if (!NO_DAEMON_NEEDED.has(cmd) && !alone) {
     const ok = await checkDaemon();
     if (!ok) {
@@ -109,7 +110,6 @@ export async function run(argv: string[]): Promise<void> {
         return await run(args);
       }
       case "agents": {
-        // Strings, so that no address, amount or data is read as a number.
         const { parse, run } = await import("./commands/agents.ts");
         return await run(parse(rest));
       }

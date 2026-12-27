@@ -1,5 +1,5 @@
-import { BaseError, createPublicClient, formatUnits, hashTypedData, http, zeroAddress, type Hex, type PublicClient } from "viem";
-import type { Address, RiskFinding } from "../core/types.ts";
+import { type BaseError, createPublicClient, formatUnits, hashTypedData, http, zeroAddress, type Hex, type PublicClient } from "viem";
+import type { Address } from "../core/types.ts";
 import { agentName, agentsAccount, agentsWallet, logAgents, type AgentsEntry, type AgentsWallet } from "../core/agents.ts";
 import { getKnownChain, isLocalChain, listHotChains, loadAllChains, LOCAL_IDS, mergeChains, networkKind } from "../core/chains.ts";
 import { errorWords } from "../core/error-words.ts";
@@ -7,23 +7,20 @@ import { describeTx, describeTypedData, sentAlong, typedDataChainId, typedDataCo
 import { messageBytes, messageText, shortName } from "../core/message.ts";
 import { refreshRpcSettings, resolveChainRpcUrl } from "../core/providers.ts";
 import { chooseRoutes, LOCAL_PATIENCE } from "../core/rpc.ts";
-import { freeNumber, howItSaid, isKnown, NODE_CODES, NotCounted, sendFrom, signText, type SignGuard } from "../core/signer.ts";
+import { moneyNetwork } from "../core/money/networks.ts";
+import { MoneyRefusal } from "../core/money/types.ts";
+import { freeNumber, howItSaid, isKnown, sendFrom, signText, type SignGuard } from "../core/signer.ts";
 import { quoted } from "../core/token-meta.ts";
 import { json, knownChain, namedAddress, problemWith, sourceToOrigin, validOrigin, type IncomingRequest, type JsonHandler } from "./handlers.ts";
+import type { Wanted } from "./money-chain.ts";
+import { realNetworks } from "./money-status.ts";
+import { moneyAnswers, moneyRequest, noticeStop, theMoney, type MoneyAnswer, type MoneyLog } from "./money.ts";
+import { Refusal, refusalFor } from "./refusal.ts";
 
 // The agents' wallet: it signs without the user, on test networks and local
-// chains only. Nothing here opens a window, looks at one of his wallets or
-// writes to his log, his connections or his list of requests.
-
-export type Reason =
-  | "real_networks_off" | "no_such_wallet" | "stopped" | "unknown_network" | "would_fail" | "unreachable"
-  | "unreadable" | "danger" | "bad_agent" | "bad_request" | "not_supported";
-
-class Refusal extends Error {
-  constructor(readonly reason: Reason, message: string, readonly more: { data?: Hex; findings?: RiskFinding[] } = {}, readonly silent = false) {
-    super(message);
-  }
-}
+// chains only. Where he set a limit for real money, another one answers
+// (money.ts). Nothing here opens a window, looks at one of his wallets or writes
+// to his log, his connections or his list of requests.
 
 export const handleAgents: JsonHandler = async () => {
   await refreshRpcSettings({ now: true });
@@ -31,7 +28,7 @@ export const handleAgents: JsonHandler = async () => {
     const kind = networkKind(id);
     return kind === "real" ? [] : [{ id, name, kind }];
   });
-  const status = { realNetworks: { on: false, rule: "off" }, networks };
+  const status = { realNetworks: await realNetworks(), networks };
   try {
     const wallet = await agentsWallet();
     return json(wallet ? { exists: true, address: wallet.address, stopped: wallet.stopped, ...status } : { exists: false, stopped: false, ...status });
@@ -41,9 +38,9 @@ export const handleAgents: JsonHandler = async () => {
   }
 };
 
-type About = Pick<AgentsEntry, "what" | "chainId" | "agent">;
+type About = Pick<AgentsEntry, "chainId" | "agent"> & MoneyLog;
 interface Done {
-  answer: { accounts?: Address[]; signature?: Hex; txHash?: Hex; reason?: "unclear"; error?: string };
+  answer: MoneyAnswer;
   did: AgentsEntry["did"];
 }
 
@@ -66,7 +63,7 @@ export const handleAgentsRequest: JsonHandler = async (req) => {
     return json({ decision: "approve", ...answer });
   } catch (thrown) {
     // Also for what nobody thought of: an agent gets a no it can read.
-    const err = thrown instanceof Refusal ? thrown : new Refusal("bad_request", `kura could not do this: ${shortName(errorWords(thrown), 300)}`);
+    const err = thrown instanceof MoneyRefusal ? thrown : new Refusal("bad_request", `kura could not do this: ${shortName(errorWords(thrown), 300)}`);
     if (err !== thrown) console.error("[daemon] agents' request failed:", thrown);
     // Nobody refused anything when the caller simply left.
     if (!req.signal.aborted) await log({ did: "refused", reason: err.reason });
@@ -88,6 +85,16 @@ async function act(body: IncomingRequest, about: About, signal: AbortSignal): Pr
   if (problem) throw new Refusal(problem.startsWith("typed data") ? "unreadable" : "bad_request", problem);
   if (!Number.isSafeInteger(body.chainId) || body.chainId <= 0) throw new Refusal("bad_request", "chainId is not the number of a network");
   const named = namedAddress(body);
+  const real = networkKind(body.chainId) === "real" ? await moneyAnswers(body) : undefined;
+  if (real) {
+    const params = body.payload.params as unknown[] | undefined;
+    return moneyRequest({
+      kind: body.kind, chainId: body.chainId, agent: about.agent, site: siteOf(body), named,
+      ...(body.kind === "eth_sendTransaction" && { tx: () => wantedOf(body.payload) }),
+      ...(body.kind === "eth_signTypedData_v4" && { typed: typeof params?.[1] === "string" ? JSON.parse(params[1]) : params?.[1] }),
+      ...(body.kind === "personal_sign" && { message: String(params?.[0] ?? "") }),
+    }, real, about, signal);
+  }
   if (named && named.toLowerCase() !== wallet.address.toLowerCase()) {
     throw new Refusal("bad_request", `this asks for ${named}, and the agents' wallet is ${wallet.address}: connect again`);
   }
@@ -117,13 +124,23 @@ async function act(body: IncomingRequest, about: About, signal: AbortSignal): Pr
 async function theWallet(): Promise<AgentsWallet> {
   const wallet = await agentsWallet().catch((err: Error) => { throw new Refusal("stopped", err.message); });
   if (!wallet) throw new Refusal("no_such_wallet", "there is no agents' wallet yet: the user makes it with `kura agents create`");
-  if (wallet.stopped) throw new Refusal("stopped", "the user stopped the agents' wallet");
+  if (wallet.stopped) {
+    await noticeStop();
+    throw new Refusal("stopped", "the user stopped the agents' wallet");
+  }
   return wallet;
 }
 
 const account = (wallet: AgentsWallet) => agentsAccount(wallet).catch((err: Error) => { throw new Refusal("no_such_wallet", err.message); });
 
 // --- networks --------------------------------------------------------------
+
+// How the user allows a real network, where he can.
+async function byTheUser(id: number | undefined): Promise<string> {
+  if (!moneyNetwork(id ?? 0)) return "";
+  const made = await theMoney().catch(() => true);
+  return `. The user can allow it within a limit: ${made ? "" : "`kura agents money create`, then "}\`kura agents limit\``;
+}
 
 const LOCALS = `${LOCAL_IDS.first} to ${LOCAL_IDS.last}`;
 
@@ -132,7 +149,7 @@ async function testNetwork(id: number, what: string): Promise<{ name: string; cl
   if (networkKind(id) === "real") {
     const known = getKnownChain(id)?.name ?? (Object.values(await import("viem/chains")) as { id?: number; name?: string }[]).find((c) => c.id === id)?.name;
     if (!known) throw new Refusal("unknown_network", `unknown chain ${id}: a local chain needs a number from ${LOCALS}, as in \`anvil --chain-id ${LOCAL_IDS.first}\``);
-    throw new Refusal("real_networks_off", `${what} ${known} (${id}), a real network, and those are off for the agents' wallet. For a local copy of it: \`anvil --fork-url URL --chain-id ${LOCAL_IDS.first}\``);
+    throw new Refusal("real_networks_off", `${what} ${known} (${id}), a real network, and those are off for the agents' wallet. For a local copy of it: \`anvil --fork-url URL --chain-id ${LOCAL_IDS.first}\`${await byTheUser(id)}`);
   }
   if (!(await knownChain(id))) {
     throw new Refusal("unknown_network", `unknown chain ${id}: add it with \`kura chain add ${id} ${isLocalChain(id) ? "http://127.0.0.1:8545" : "RPC-URL"} --yes\``);
@@ -147,31 +164,6 @@ async function testNetwork(id: number, what: string): Promise<{ name: string; cl
 
 const clientOf = (id: number, url: string) => createPublicClient({ transport: http(url, patience(id)) });
 const patience = (id: number) => (isLocalChain(id) ? LOCAL_PATIENCE : { timeout: 10_000, retryCount: 1 });
-
-// What a network said, as an answer. viem wraps the cause several times.
-function refusalFor(err: unknown, network: string): Refusal {
-  if (err instanceof Refusal) return err;
-  if (err instanceof NotCounted) return new Refusal("unreachable", err.message);
-  const chain: Error[] = [];
-  for (let e = err; e instanceof Error; e = e.cause) chain.push(e);
-  const refusal = chain.find((e) => e instanceof Refusal);
-  if (refusal) return refusal as Refusal;
-  const status = chain.map((e) => (e as { status?: unknown }).status).find((n) => typeof n === "number");
-  if (status) return new Refusal("unreachable", `the RPC of ${network} answers with HTTP ${status}: ${status === 429 ? "too many requests, wait a moment" : "it does not take this request"}`);
-  if (chain.some((e) => ["HttpRequestError", "TimeoutError"].includes(e.name))) {
-    return new Refusal("unreachable", `${network} does not answer${chain.some((e) => e.name === "TimeoutError") ? " in time" : ": is its node running?"}`, {}, true);
-  }
-  const raw = chain.map((e) => (e as { data?: unknown }).data).find((d) => typeof d === "string" && /^0x([0-9a-f]{2})+$/i.test(d)) as Hex | undefined;
-  const last = chain.at(-1);
-  const words = (last instanceof BaseError && (last.details || last.shortMessage)) || last?.message || String(err);
-  // A limit of the provider or the like, and nothing about the transaction.
-  const code = chain.map((e) => (e as { code?: unknown }).code).find((c) => typeof c === "number");
-  if (!raw && code !== undefined && !NODE_CODES.includes(code as number)) {
-    return new Refusal("unreachable", `the RPC of ${network} says: ${shortName(errorWords(words), 300)}`);
-  }
-  // Behind the name of a contract's own error come its bytes: those are in `data`.
-  return new Refusal("would_fail", `${network} says: ${shortName(errorWords(words).replace(/(custom error 0x[0-9a-f]{8}).*/is, "$1"), 300)}`, raw ? { data: raw } : {});
-}
 
 // --- signatures ------------------------------------------------------------
 
@@ -191,7 +183,7 @@ async function signMessage(body: IncomingRequest, about: { what: string }, walle
     const networks = [...text.matchAll(/^\s*chain id:\s*(\S+)/gim)].map((m) => Number(m[1]));
     const real = networks.find((id) => networkKind(id) === "real");
     if (!networks.length || real !== undefined) {
-      throw new Refusal("real_networks_off", `this signs in ${real === undefined ? "without naming a network" : `on network ${real}, a real one`}, and those are off for the agents' wallet: switch the page to a test network first`);
+      throw new Refusal("real_networks_off", `this signs in ${real === undefined ? "without naming a network" : `on network ${real}, a real one`}, and those are off for the agents' wallet: switch the page to a test network first${await byTheUser(real)}`);
     }
     const site = siteOf(body), host = site && new URL(site).host;
     const domain = signIn[1]!.replace(/^https?:\/\//i, "").toLowerCase();
@@ -245,31 +237,36 @@ const MOST_WEI = BigInt(Number.MAX_SAFE_INTEGER);
 // Which agent has which number on which network, as far as this daemon knows.
 const numbers = new Map<string, string>();
 
-async function send(body: IncomingRequest, about: About, wallet: AgentsWallet, guard: SignGuard): Promise<Done> {
-  const { payload, chainId } = body;
-  const to = payload.to ?? null;
-  const data = payload.data ?? "0x";
+// The fields of a transaction as they were asked for. What an agent sets itself
+// is signed as it stands: with a number of its own it replaces a transaction.
+function fieldsOf(payload: IncomingRequest["payload"]): { to: Address | null; data: Hex; value: bigint; gas?: bigint; nonce?: number; price?: bigint; most?: bigint; tip?: bigint } {
+  const to = payload.to ?? null, data = payload.data ?? "0x";
   const extra = ["authorizationList", "blobs", "blobVersionedHashes", "accessList"].find((k) => payload[k] !== undefined && payload[k] !== null && !(k === "accessList" && Array.isArray(payload[k]) && !payload[k].length));
   if (extra) throw new Refusal("not_supported", `the agents' wallet sends no transactions with ${extra}`);
-  let value: bigint, gas: bigint | undefined;
-  // What an agent sets itself is signed as it stands: with a number of its own it
-  // replaces a transaction.
-  const own: { nonce?: number; maxFeePerGas?: string; maxPriorityFeePerGas?: string; gasPrice?: string } = {};
+  let value: bigint, gas: bigint | undefined, nonce: bigint | undefined, price: bigint | undefined, most: bigint | undefined, tip: bigint | undefined;
   try {
     value = BigInt(payload.value || 0);
     gas = payload.gas ? BigInt(payload.gas) : undefined;
     const given = (name: string) => (payload[name] === undefined || payload[name] === null || payload[name] === "" ? undefined : BigInt(payload[name] as string));
-    const nonce = given("nonce"), price = given("gasPrice"), most = given("maxFeePerGas"), tip = given("maxPriorityFeePerGas");
+    [nonce, price, most, tip] = ["nonce", "gasPrice", "maxFeePerGas", "maxPriorityFeePerGas"].map(given);
     if (price !== undefined && (most !== undefined || tip !== undefined)) throw new Error("two kinds of fees");
     if ([gas, nonce, price, most, tip].some((n) => n !== undefined && (n < 0n || n > MOST_WEI))) throw new Error("out of range");
-    if (nonce !== undefined) own.nonce = Number(nonce);
-    own.gasPrice = price?.toString();
-    own.maxFeePerGas = most?.toString();
-    own.maxPriorityFeePerGas = tip?.toString();
   } catch {
     throw new Refusal("bad_request", "value, gas, nonce or a fee is not a number that fits");
   }
   if (value < 0n || (to !== null && !/^0x[0-9a-f]{40}$/i.test(String(to)))) throw new Refusal("bad_request", "value or to does not fit");
+  return { to, data, value, gas, nonce: nonce === undefined ? undefined : Number(nonce), price, most, tip };
+}
+
+// For real money a fee of the older kind is the same as both of the newer.
+function wantedOf(payload: IncomingRequest["payload"]): Wanted {
+  const { price, most = price, tip = price, ...rest } = fieldsOf(payload);
+  return { ...rest, maxFeePerGas: most, maxPriorityFeePerGas: tip };
+}
+
+async function send(body: IncomingRequest, about: About, wallet: AgentsWallet, guard: SignGuard): Promise<Done> {
+  const { chainId } = body, { to, data, value, gas, nonce, price, most, tip } = fieldsOf(body.payload);
+  const own = { nonce, gasPrice: price?.toString(), maxFeePerGas: most?.toString(), maxPriorityFeePerGas: tip?.toString() };
   about.what = to ? `Call ${to}` : "Deploy contract";
   const { name, urls, all, fresh } = await testNetwork(chainId, "this goes to");
   const local = isLocalChain(chainId);

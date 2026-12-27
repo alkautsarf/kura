@@ -136,6 +136,23 @@ export interface AgentsEntry {
   what: string;
   txHash?: string;
   reason?: string;
+  // Only of the wallet for real money, amounts in dollars. For reading: nothing
+  // is decided by it.
+  wallet?: "money";
+  // Counted.
+  usd?: number;
+  // What left minus what came back, and the fee as it was in the end.
+  gone?: number;
+  fee?: number;
+  // The contract that got it and gave nothing with a price back.
+  into?: Address;
+  // The tokens that came in.
+  got?: Address[];
+  // The end of a signature or of an approval at Permit2, in seconds.
+  until?: number;
+  allowed?: [token: Address, spender: Address, raw: string];
+  // The number of the transaction, or of the permit at its token.
+  nonce?: number;
 }
 
 export async function logAgents(entry: Omit<AgentsEntry, "ts">): Promise<void> {
@@ -145,11 +162,15 @@ export async function logAgents(entry: Omit<AgentsEntry, "ts">): Promise<void> {
 
 export async function readAgentsLog(): Promise<AgentsEntry[]> {
   if (!existsSync(PATH_AGENTS_LOG)) return [];
-  return (await readFile(PATH_AGENTS_LOG, "utf8")).split("\n").flatMap((line) => {
-    try {
-      return line ? [JSON.parse(line) as AgentsEntry] : [];
-    } catch {
-      return [];
-    }
-  });
+  const all: AgentsEntry[] = [], at = new Map<string, number>();
+  for (const line of (await readFile(PATH_AGENTS_LOG, "utf8")).split("\n")) {
+    let entry: AgentsEntry;
+    try { if (!line) continue; entry = JSON.parse(line) as AgentsEntry; } catch { continue; }
+    // A second line about a transaction says what became of it.
+    const { txHash } = entry ?? {}, before = txHash === undefined ? undefined : at.get(txHash);
+    if (before !== undefined) { all[before] = { ...entry, ts: all[before]!.ts }; continue; }
+    if (txHash !== undefined) at.set(txHash, all.length);
+    all.push(entry);
+  }
+  return all;
 }

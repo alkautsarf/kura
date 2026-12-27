@@ -107,7 +107,7 @@ async function enrich(input: AssessInput): Promise<RiskContext["external"]> {
   return out;
 }
 
-function collectAddressFlags(sec: Awaited<ReturnType<typeof addressSecurity>>): string[] {
+export function collectAddressFlags(sec: Awaited<ReturnType<typeof addressSecurity>>): string[] {
   if (!sec) return [];
   const out: string[] = [];
   if (sec.cybercrime) out.push("cybercrime");

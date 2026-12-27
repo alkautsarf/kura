@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-27
+
+### Added
+- Agents can use real money on Base without asking, within a limit you set. `kura agents money create` makes a wallet for it with a key of its own, `kura agents limit 25/day` turns it on (also `100 total`, both together, or `none`; `--for 1h` ends it by itself). Whatever allows more needs Touch ID. It is off at first and after every update.
+- What can leave that wallet is counted in dollars before it is signed: payments, trades, approvals, permits and fees, for all agents and sites together. Unlimited approvals are always refused.
+- `kura agents money` says what is in it, what agents signed for and what is still open. `kura agents close` takes back open approvals, also at Permit2, and ends a transaction that no block took. `kura agents out --to NAME` sends everything to one of your own wallets. The agents' screen (`i`) shows and does the same.
+- `kura agents`, `money`, `limit`, `close` and `out` take `--json`.
+- `GET /agents` has `realNetworks` with the rule, what is left and the address; answers for real money have `countedUsd` and `leftUsd`. New reasons for a no: `limit`, `unlimited`, `no_price` and `bad_trade`.
+
+### Changed
+- `kura agents stop` stops both wallets and says what is still open. After `start`, real money stays off until you set a limit again.
+- `kura agents` takes no option that its command does not know.
+- An agent that asks for Base while real money is off hears how you allow it.
+- What agents were refused stands in the log in words, also when the no came early.
+
 ## [0.5.1] - 2026-12-27
 
 ### Fixed
@@ -235,6 +250,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `encodeErc20Transfer(to, amount)` extracted to `core/decode-tx.ts`; CLI and TUI now share one ERC20 transfer encoder.
 - `DEFAULT_HOT_CAPABILITIES` constant + `mergeChains(hot)` helper added to `core/chains.ts` so CLI and TUI add flows can't drift on capability defaults.
 
+[0.6.0]: https://github.com/alkautsarf/kura/releases/tag/v0.6.0
 [0.5.1]: https://github.com/alkautsarf/kura/releases/tag/v0.5.1
 [0.5.0]: https://github.com/alkautsarf/kura/releases/tag/v0.5.0
 [0.4.2]: https://github.com/alkautsarf/kura/releases/tag/v0.4.2

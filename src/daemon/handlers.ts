@@ -11,6 +11,7 @@ import {
 } from "../core/config.ts";
 import { loadAllChains, getKnownChain, isLocalChain, networkKind, reloadHotChains } from "../core/chains.ts";
 import { agentName, isAgentsAddress } from "../core/agents.ts";
+import { isMoneyAddress } from "../core/money/key.ts";
 import { claim, decide, enqueue, enrich, get, list as listPending, reset as resetPending, withdraw, type Decision } from "./requests.ts";
 import { clearProviderKeys, hasAnkrAdvanced } from "../core/providers.ts";
 import { recentEvents, sseStream, subscribe } from "./events.ts";
@@ -365,7 +366,7 @@ export const handleRequestsCreate: JsonHandler = async (req) => {
   }
   const agent = body.agent === undefined ? undefined : agentName(body.agent);
   if (agent === null) return json({ decision: "reject", reason: "bad_agent", error: "the name of an agent has 1 to 40 letters, digits, spaces or . _ - : / @ #" });
-  if (await isAgentsAddress(namedAddress(body))) {
+  if ((await isAgentsAddress(namedAddress(body))) || isMoneyAddress(namedAddress(body))) {
     return json({ decision: "reject", reason: "no_such_wallet", error: "this is for the agents' wallet, not for one of the user's" });
   }
   if (!(await knownChain(body.chainId))) {

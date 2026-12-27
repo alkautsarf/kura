@@ -45,7 +45,8 @@ kura watch            # live SSE stream of daemon events
 kura wallet list      # manage wallets (also: add | use | remove | show | migrate)
 kura chain list       # manage chains (also: add <id> <rpc> | remove | show)
 kura rpc              # RPC routing: provider + per-chain overrides (also: provider | set | unset)
-kura agents           # a wallet AI agents use without you, on test networks (also: create | stop | start | log | send | sign)
+kura agents           # wallets AI agents use without you, on test networks (also: create | stop | start | log | send | sign)
+kura agents money     # and with real money, within a limit you set (also: limit | close | out)
 kura install-shim     # (re)install the qutebrowser userscript
 kura reset            # clear a stuck popup pipeline (add --hard to restart the daemon too)
 ```
@@ -167,6 +168,46 @@ kura agents sign --as my-agent --message "hello"
 Any program that runs as you can use this wallet: keep only test coins in it.
 
 Over HTTP (with the `X-Kura-Key` header): `GET /agents` says what there is, `POST /agents/requests` takes `{ agent, kind, chainId, source, payload }`. A refusal has a `reason` for the program and an `error` for the reader. `/requests` stays for your own wallets, with window and Touch ID; an optional `agent` there is shown in the window.
+
+### Real money, within a limit
+
+Agents can also pay, trade and sign on Base without asking you, up to an amount you set. They use one more wallet for that, with a key of its own, apart from the one for test networks and from all of yours. It is off until you turn it on, and off again after every update of kura.
+
+```sh
+kura agents create                 # the wallet for test networks comes first (Touch ID)
+kura agents money create           # the one for real money (Touch ID). It prints an address
+                                   # send ETH for the fees and USDC to that address, on Base
+kura agents limit 25/day           # says all of what that allows, then asks for Touch ID
+kura agents money                  # what is in it, what agents signed for, what is still open
+kura agents limit off              # off at once
+```
+
+**The limit.** `25/day` holds in any 24 hours, `100 total` in all, `25/day 100 total` is both, `none` is no limit. `--for 1h` ends it by itself, after 365 days at the latest. A total goes on from what went before, also under a higher one and after it was off; `--anew` starts it again. Each command states the whole rule. What allows more needs your finger; lowering, `limit off` and `kura agents stop` do not. There is one limit for all agents and sites together. Agents can read it and can ask for a higher one, and only your finger grants that.
+
+**What counts.** What can leave the wallet is counted in dollars before the signature that makes it possible:
+
+- A payment or a trade counts in full with the most its fee can be, whatever comes back. $10 into a protocol and out again is $10 and the fees.
+- An approval or a permit counts when it is given and holds its part of the limit until it is used, taken back or replaced by another approval for the same contract. `kura agents close` takes back all that are open, also those at Permit2; they are free again 24 hours later. What a permit held that nobody used is free 24 hours after its end.
+- So "signed for" can be more than what is really gone. `kura agents money` shows both, as far as kura sees it.
+- kura asks two addresses of the network, and gives something back only when both say that it is used up. While one does not answer, approvals stay counted, and `money` and `close` name it.
+- What is free again goes by the time of the network and by the clock of this Mac. When they are minutes apart, nothing is signed.
+
+**What agents get a no for,** also without a limit: unlimited approvals, signatures that hold longer than an hour, orders, NFTs that leave, and what kura cannot read. Under a limit also a trade that gives back less than 85 percent. Each no says why and, where there is one, the way that works.
+
+**What the limit does not cover:**
+
+- It holds exactly for ETH, WETH and USDC, so put only those in. What agents buy with them (other tokens, deposits in a protocol) is counted when they buy it, and can still be lost later on top of the limit. With $25 a day, that can be $125 after five days.
+- A token no source has a price for counts $0 when it leaves, and the answer says so. While a source does not answer, the token stays where it is. Some tokens take no approval back, or do not say what they still allow: `close` says so and stops counting it.
+- The limit holds for what agents do through kura. An agent that runs commands on this Mac could take the key itself, so never keep more in this wallet than you can lose.
+- `limit off` and `stop` end new signatures. What was signed before can still be used: both commands say what that is, and `kura agents close` takes the approvals back. A signature that nobody used yet cannot be taken back; it ends within the hour.
+
+`kura agents out --to NAME` sends all of it back to one of your own wallets (Touch ID), also from the other networks kura comes with if something was sent there by mistake, turns the limit off and names what it could not move. When something should have gone and did not, it says that first. It looks for the coin, the dollars, what agents had, and with an Ankr key for the tokens Ankr knows; where it cannot list them all, it says so.
+
+A transaction that stays on its way holds up the next one for two minutes. After that any new one takes its place, for a higher fee; `close` and `out` do so right away when it is one of an agent. One that no block ever takes keeps its amount until its number is used: by the next transaction, or by `kura agents close`, which sends an empty one for it. 24 hours later the amount is free again.
+
+When the file with the count is lost, nothing is signed any more. `money`, `stop` and `limit off` then say what the log knows to be open, `close` takes that back (Touch ID) without a limit, and with a new limit the first day counts as used up. That is also so when `money create` finds a key without a count.
+
+For programs: `kura agents`, `log`, `money`, `limit`, `close` and `out` take `--json`; the exit code is 1 when the answer is no, when `close` leaves an approval open and when `out` could not send something (`unsent`). In `GET /agents`, `realNetworks` has the rule, what is left, the address of this wallet and the networks it answers for; on all others it is `address`. An answer of `POST /agents/requests` on those has `countedUsd`, `leftUsd` and sometimes a `note`. A no has `leftUsd`, `freeAt` when waiting alone helps, `instead` when there is another way, and `countedUsd` when it was signed and the network did not take it. While the network is slow, `GET /agents` answers with what is written down and says so in `error`.
 
 ## qutebrowser integration
 

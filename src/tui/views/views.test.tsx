@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { testRender } from "@opentui/solid";
@@ -8,11 +8,16 @@ import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { agentsWallet, createAgentsWallet, logAgents } from "../../core/agents.ts";
 import { getKnownChain, listHotChains } from "../../core/chains.ts";
 import { getConfig, getWallet, listSessions, listWallets, setDefaultWallet } from "../../core/config.ts";
+import { dropLock, takeLock } from "../../core/money/lock.ts";
+import type { MoneyStatus } from "../../core/money/types.ts";
 import { PATH_AGENTS, PATH_AGENTS_LOG, PATH_AUDIT, PATH_CHAINS } from "../../core/paths.ts";
 import type { Portfolio } from "../../core/types.ts";
+import { times } from "../../daemon/money-chain.ts";
+import { forgetMoney } from "../../daemon/money.ts";
 import { lookOf } from "../../look/check.ts";
 import type { Place } from "../../look/index.ts";
-import { audit, call, chain, grant, home, settle, SITE, startDaemon, touchId, until, wallets, web, writeState } from "../../testing/stand-ins.ts";
+import * as base from "../../testing/pretend-base.ts";
+import { audit, call, chain, grant, home, money, settle, SITE, startDaemon, touchId, until, wallets, web, writeState } from "../../testing/stand-ins.ts";
 import { forgetClient } from "../api.ts";
 import { AgentsView } from "./agents.tsx";
 import { ChainView } from "./chains.tsx";
@@ -380,4 +385,228 @@ test("agents: none yet, then what they did, and stopping them", async () => {
   // Behind Touch ID, without asking for it.
   expect([existsSync(join(home, "keys")), touchId.log()]).toEqual([true, []]);
   expect(audit().filter((e) => e.type === "tx_signed")).toEqual([]);
+});
+
+describe("the agents' real money", () => {
+  const quiet = { ...times }, status = async () => (await call("/agents/money")).body as MoneyStatus;
+  const pay = async (usdc: number) => (await call("/agents/requests", { source: `shim:${SITE}`, origin: SITE, agent: "research", chainId: 8453, kind: "eth_sendTransaction", payload: { to: base.USDC, data: base.calls("transfer", base.FRIEND, BigInt(usdc * 1e6)) } })).body;
+  const asks = () => touchId.log().filter((l) => l.startsWith("up ")).map((l) => l.slice(3));
+  // Touch ID that waits for `let go`.
+  const waits = async (act: () => Promise<void>) => {
+    const path = join(money.folder, "kura-signer"), script = readFileSync(path, "utf8"), log = join(home, "touch.log");
+    writeFileSync(path, `#!/bin/sh\necho "up $3" >> '${log}'\ntrap 'echo closed >> "${log}"; exit 143' TERM\nwhile :; do sleep 0.01; done\n`);
+    try { await act(); } finally { writeFileSync(path, script); }
+  };
+  beforeEach(async () => {
+    base.up();
+    Object.assign(times, { onItsWay: 60_000, counted: 250, again: 5 });
+    takeLock();
+    forgetMoney(times.onItsWay);
+    await createAgentsWallet();
+  });
+  afterEach(() => { base.down(); dropLock(); Object.assign(times, quiet); });
+  const view = (w = 153, h = 31) => show(() => <AgentsView look={lookOf(w, h)} place={at} onClose={() => closed++} />, w, h);
+  const ready = async () => {
+    const { money: { address } } = (await call("/agents/money", { do: "create" })).body;
+    base.gives(address, { usdc: 100_000_000n, coin: 10n ** 16n });
+    return address as `0x${string}`;
+  };
+  const limit = (daily: number) => call("/agents/money", { do: "limit", rule: "limit", daily, on: [8453] });
+
+  test("made and limited with his finger, lowered and off without it", async () => {
+    const s = await view();
+    await s.says("Real money is off. m makes a wallet");
+    await s.type("m");
+    await s.says("Make a wallet for real money?", "An agent that runs commands");
+    await s.enter();
+    await s.says("The agents' real money", "It signs nothing until you set a limit.", "Nothing yet. Send only ETH", "made, and still off");
+    const { address } = await status();
+    await s.says(address!);
+    base.gives(address!, { usdc: 100_000_000n, coin: 10n ** 16n });
+    await s.type("l");
+    await s.says("How much may agents sign for?", "So much in all", "No limit");
+    await s.enter();
+    await s.says("In any 24 hours", "nothing more than now");
+    // What he types is no key, and what is wrong is said where he is.
+    await s.type("ten");
+    await s.enter();
+    await s.says("It needs an amount above 0");
+    for (let n = 0; n < 3; n++) s.t.mockInput.pressBackspace();
+    await s.type("25");
+    await s.says("sign for $25 a day on Base", "asked for, this allows more than now");
+    touchId.refuse(true);
+    await s.enter();
+    await s.says("You said no, so nothing was done.", "$25 a day");
+    await s.enter();
+    await s.says("You said no a moment ago");
+    touchId.refuse(false);
+    (await import("../../daemon/money-rule.ts")).forgetNo();
+    await s.enter();
+    await s.says("$25 a day on Base", "$0.00 of $25 in 24 hours", "$25.00", "the limit is set", "Real money off");
+    expect(asks().at(-1)).toBe("let agents spend up to $25 in any 24 hours on Base");
+
+    expect((await pay(10)).decision).toBe("approve");
+    await s.says("$10.02 of $25", "$14.98", "Send 10 USDC", "It counts $10.02");
+    // It begins with what is set. Less needs no finger.
+    const before = asks().length;
+    await s.type("l");
+    await s.enter();
+    await s.says("no more than now");
+    s.t.mockInput.pressBackspace(); s.t.mockInput.pressBackspace();
+    await s.type("20");
+    await s.says("sign for $20 a day");
+    await s.enter();
+    await s.says("$10.02 of $20");
+    await s.type("f");
+    await s.says("It signs nothing until you set a limit.", "real money is off");
+    expect([asks().length, (await status()).rule.rule, (await pay(1)).reason]).toEqual([before, "off", "real_networks_off"]);
+    await s.says("real money was off for it then");
+  }, 20_000);
+
+  test("esc closes the question of Touch ID, and so does leaving", async () => {
+    await ready();
+    const s = await view();
+    await s.says("It signs nothing until");
+    await waits(async () => {
+      await s.type("l");
+      await s.enter();
+      await s.type("25");
+      const before = asks().length;
+      await s.enter();
+      await s.says("Waiting for Touch ID", "Cancel");
+      await until(() => asks().length > before, "Touch ID");
+      await s.esc();
+      await until(() => touchId.log().at(-1) === "closed", "the end of the question");
+      await s.says("cancelled", "$25 a day on Base", "Set it");
+      await s.enter();
+      await until(() => asks().length > before + 1, "Touch ID again");
+      s.t.renderer.destroy();
+      await until(() => touchId.log().filter((l) => l === "closed").length === 2, "the end of that one too");
+    });
+    expect([closed, (await status()).rule.rule]).toEqual([0, "off"]);
+  }, 20_000);
+
+  test("what is open is taken back, and everything goes to one of his wallets", async () => {
+    const address = await ready();
+    await limit(2_000);
+    base.allows(base.USDC, address, base.ROUTER, 0n);
+    expect((await call("/agents/requests", { source: `shim:${SITE}`, origin: SITE, agent: "research", chainId: 8453, kind: "eth_sendTransaction", payload: { to: base.USDC, data: base.calls("approve", base.ROUTER, 2_000_000n) } })).body.decision).toBe("approve");
+    const s = await view();
+    await s.says("Still open", "2 USDC to 0x0000...");
+    await s.type("c");
+    await s.says("Take back 1 approval?", "on Base");
+    await s.enter();
+    await s.says("nothing is open any more");
+    expect(base.allowance(base.USDC, address, base.ROUTER)).toBe(0n);
+    await s.type("t");
+    await s.says("Take everything out", "100 USDC", wallets.main.address, YOU);
+    await s.type("j");
+    await s.enter();
+    await s.says("It went to second", "Sent 100 USDC on Base.");
+    expect(asks().at(-1)).toMatch(/^send everything of the agents \(\$1\d\d\.\d\d\) to second, /);
+    expect(base.holds(base.USDC, YOU)).toBe(100_000_000n);
+    await s.enter();
+    await s.says("It signs nothing until you set a limit.");
+  }, 20_000);
+
+  test("a stop ends both, and a daemon that is gone is said", async () => {
+    await ready();
+    await limit(2_000);
+    const s = await view(80, 24);
+    await s.says("$20 a day on Base", "Stop all");
+    await s.type("x");
+    await s.says("wallets, also not with");
+    await s.type("y");
+    await until(async () => (await agentsWallet())!.stopped && (await status()).rule.rule === "off", "both are off");
+    await s.says("Stopped", "It signs nothing. After kura agents start");
+    await s.type("l");
+    await s.says("the agents are stopped");
+    s.t.renderer.destroy();
+
+    rmSync(PATH_AGENTS, { force: true });
+    await createAgentsWallet();
+    await limit(2_000);
+    const again = await view();
+    await again.says("$20 a day on Base");
+    const real = globalThis.fetch;
+    try {
+      globalThis.fetch = (async (url: string, init?: RequestInit) => { if (String(url).endsWith("/agents/money")) throw Object.assign(new Error("no"), { code: "ConnectionRefused" }); return real(url, init); }) as typeof fetch;
+      await again.type("f");
+      await again.says("kura's daemon is not running, so nothing is signed", "$20 a day on Base");
+      await again.type("l");
+      await again.enter();
+      await again.type("0");
+      await again.enter();
+      await again.says("kura's daemon does not answer, so nothing was done.");
+    } finally { globalThis.fetch = real; }
+  }, 20_000);
+
+  test("y copies the address of the real one, and Y the one for test networks", async () => {
+    const address = await ready(), copied: string[] = [], real = Bun.spawn;
+    Bun.spawn = ((options: { cmd: string[] }) => (options.cmd[0] !== "pbcopy" ? real(options as never) : { stdin: { write: (s: string) => copied.push(s), end: () => {} }, exited: Promise.resolve(0) })) as typeof Bun.spawn;
+    try {
+      const s = await view();
+      await s.says(address, "Copy address, real or test");
+      await s.type("y");
+      await s.says("copied the real one");
+      await s.type("Y");
+      await s.says("copied the test one");
+      expect(copied).toEqual([address, (await agentsWallet())!.address]);
+    } finally { Bun.spawn = real; }
+  });
+
+  test("while everything is sent it does not speak of his finger any more", async () => {
+    await ready();
+    const s = await view();
+    // Also when the limit was off before.
+    for (const before of [() => limit(2_000), async () => {}]) {
+      const wait = Promise.withResolvers<void>();
+      await before();
+      await s.type("g");
+      await s.type("t");
+      await s.says("Take everything out", "100 USDC", "Send it");
+      touchId.hold();
+      base.chain.instead.eth_sendRawTransaction = async () => { await wait.promise; throw new Error("transaction underpriced"); };
+      await s.enter();
+      await s.says("Waiting for Touch ID");
+      touchId.touch();
+      await s.says("Sending it. This can take some minutes.", "Cancel");
+      expect(await s.text()).not.toContain("Waiting for Touch ID");
+      wait.resolve();
+      await s.says("Nothing was sent");
+      await s.enter();
+    }
+  }, 30_000);
+
+  test("without a limit there is one field, and no key for the next", async () => {
+    await ready();
+    const s = await view();
+    await s.says("It signs nothing until");
+    await s.type("l");
+    await s.enter();
+    await s.says("Next field");
+    await s.esc();
+    await s.type("jj");
+    await s.enter();
+    await s.says("All this holds for", "It ends after");
+    expect(await s.text()).not.toContain("Next field");
+  });
+
+  test("a daemon that was not started again after an update is named", async () => {
+    const real = globalThis.fetch;
+    globalThis.fetch = (async (url: string, init?: RequestInit) => (String(url).endsWith("/agents/money") ? Response.json({ error: "not found" }, { status: 404 }) : real(url, init))) as typeof fetch;
+    try { await (await view()).says("still the old version: restart it", "with kura reset --hard"); } finally { globalThis.fetch = real; }
+  });
+
+  test("in the plain column its state comes first, and j goes on to what they did", async () => {
+    await ready();
+    await limit(2_000);
+    await pay(10);
+    const s = await view(60, 16);
+    await s.says("The agents' real money", "$20 a day on Base", "Left: $9.98");
+    await s.type("j");
+    await s.says("Send 10 USDC", "It counts $10.02");
+    await s.type("k");
+    await s.says("Left: $9.98");
+  }, 20_000);
 });

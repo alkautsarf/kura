@@ -49,7 +49,7 @@ const touchLog = join(home, "touch.log");
 const touchHold = join(home, "touch.hold");
 const quoted = (path: string) => `'${path}'`;
 const touchNo = join(home, "touch.no");
-writeFileSync(process.env.KURA_SIGNER, `#!/bin/sh
+const signerScript = `#!/bin/sh
 if [ "$1" = auth ]; then echo "up $3" >> ${quoted(touchLog)}; [ -f ${quoted(touchNo)} ] && exit 2; exit 0; fi
 if [ "$1" = store ]; then cat > ${quoted(join(home, "keys"))}/"$2"; exit 0; fi
 [ -f ${quoted(join(home, "keys"))}/"$2" ] || exit 3
@@ -60,8 +60,12 @@ while [ -f ${quoted(touchHold)} ]; do sleep 0.02; done
 [ -f ${quoted(touchNo)} ] && exit 2
 echo touched >> ${quoted(touchLog)}
 cat ${quoted(join(home, "keys"))}/"$2"
-`);
-chmodSync(process.env.KURA_SIGNER, 0o755);
+`;
+function script(path: string, text: string): void {
+  writeFileSync(path, text);
+  chmodSync(path, 0o755);
+}
+script(process.env.KURA_SIGNER, signerScript);
 
 export const touchId = {
   hold: () => writeFileSync(touchHold, ""),
@@ -72,7 +76,88 @@ export const touchId = {
   log: (): string[] => (existsSync(touchLog) ? readFileSync(touchLog, "utf8").trim().split("\n").filter(Boolean) : []),
 };
 
+// --- the agents' real money --------------------------------------------------
+
+// The folder with everything their money wallet uses: a Keychain that keeps
+// its entries in files, the same Touch ID as above, networks and the lock.
+const standIns = join(home, "stand-ins"), entries = join(standIns, "entries");
+mkdirSync(entries, { recursive: true });
+process.env.KURA_STAND_INS = standIns;
+script(join(standIns, "kura-signer"), signerScript);
+// Knows the two calls kura makes. fail.* holds a code and how many times,
+// hang.* makes it wait, other.write is stored in place of what it is given.
+script(join(standIns, "security"), `#!/bin/sh
+cd ${quoted(standIns)} || exit 1
+way=read
+if [ "$1" = -i ]; then
+  way=write
+  IFS= read -r line
+  eval "set -- $line"
+fi
+echo "$way" >> calls
+if [ -f hang.$way ]; then
+  while [ -f hang.$way ]; do sleep 0.02; done
+  echo ended >> calls
+fi
+if [ -f fail.$way ]; then
+  read -r code times < fail.$way
+  if [ "$times" -gt 1 ]; then echo "$code $((times - 1))" > fail.$way; else rm fail.$way; fi
+  exit "$code"
+fi
+[ "$1" = "$([ $way = read ] && echo find || echo add)-generic-password" ] || exit 2
+shift
+service= account= value=
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -s) service=$2; shift ;;
+    -a) account=$2; shift ;;
+    -l) shift ;;
+    -w) value=$2; [ $way = write ] && shift ;;
+    *) exit 2 ;;
+  esac
+  shift
+done
+entry="entries/$service $account"
+if [ $way = read ]; then
+  [ -f "$entry" ] || exit 44
+  cat "$entry"
+  echo
+  exit 0
+fi
+[ -f "$entry" ] && exit 45
+[ -f other.write ] && value=$(cat other.write)
+printf %s "$value" > "$entry"
+`);
+
+const file = (name: string) => join(standIns, name);
+type Way = "read" | "write";
+export const money = {
+  folder: standIns,
+  // An entry by "service account"; null takes it away.
+  get: (entry: string): string | undefined => (existsSync(join(entries, entry)) ? readFileSync(join(entries, entry), "utf8") : undefined),
+  set: (entry: string, value: string | null): void => (value === null ? rmSync(join(entries, entry), { force: true }) : writeFileSync(join(entries, entry), value)),
+  hang: (way: Way): void => writeFileSync(file(`hang.${way}`), ""),
+  fail: (way: Way, code: number, times = 1): void => writeFileSync(file(`fail.${way}`), `${code} ${times}\n`),
+  // Stores this instead of what it is given.
+  other: (value: string): void => writeFileSync(file("other.write"), value),
+  // The calls so far, "read" or "write", and "ended" when one that hung came to its end.
+  calls: (): string[] => (existsSync(file("calls")) ? readFileSync(file("calls"), "utf8").trim().split("\n") : []),
+  // By id, the fields of MoneyNetwork; what is left out is as on Base.
+  networks: (named: Record<number, unknown>): void => writeFileSync(file("networks.json"), JSON.stringify(named)),
+  // As at the start: no wallet, no limit, Base at chain.test, and a second address nobody serves.
+  reset(): void {
+    for (const name of ["hang.read", "hang.write", "fail.read", "fail.write", "other.write", "calls", "agents-money"]) rmSync(file(name), { force: true });
+    rmSync(entries, { recursive: true, force: true });
+    mkdirSync(entries);
+    money.networks({ 8453: { urls: ["https://chain.test/8453", "https://second.test"] } });
+  },
+};
+money.reset();
+
 // --- programs --------------------------------------------------------------
+
+// Every program that was asked for, by its path or name.
+export const started: string[] = [];
 
 interface FakePopup { id: string; close: () => void }
 export const terminal = {
@@ -108,8 +193,10 @@ function popup(cmd: string[], id: string): unknown {
 export const REX_APP = { client_id: "client:mac", info: { kind: "app", platform: "macos" }, principal: { transport: "unix" }, connection_state: "connected", session_ids: ["session:mine"] };
 function fakeSpawn(options: { cmd: string[] }): unknown {
   const [bin = "", ...args] = options.cmd;
-  if (bin === process.env.KURA_SIGNER || bin === "openssl") return realSpawn(options as never);
-  switch (basename(bin)) {
+  started.push(bin);
+  // Another Bun is a second kura of a test.
+  if (bin === process.env.KURA_SIGNER || bin === "openssl" || bin === process.execPath || bin.startsWith(`${standIns}/`)) return realSpawn(options as never);
+  switch (bin === "/usr/bin/security" ? "" : basename(bin)) {
     case "tmux": {
       if (args[0] === "list-sessions") return program(terminal.tmux, (terminal.sessionLookup ?? Promise.resolve()).then(() => (terminal.tmux ? 0 : 1)));
       if (args[0] !== "display-popup") break;
@@ -280,7 +367,10 @@ globalThis.fetch = (async (input: Request | string | URL, init?: RequestInit) =>
     return Response.json({ result: { [address]: { is_honeypot: flagged.has(address) ? "1" : "0", is_open_source: "1" } } });
   }
   if (web.hosts[url.hostname]) {
-    const answer = await web.hosts[url.hostname]!(init?.body ? JSON.parse(String(init.body)) : undefined, url);
+    // Whoever asks may stop waiting.
+    const { signal } = init ?? {}, gone = new Promise<never>((_, no) => signal?.addEventListener("abort", () => no(signal.reason)));
+    gone.catch(() => {});
+    const answer = await Promise.race([web.hosts[url.hostname]!(init?.body ? JSON.parse(String(init.body)) : undefined, url), gone]);
     return answer instanceof Response ? answer : Response.json(answer);
   }
   throw new Error(`no stand-in for ${url.hostname}`);
@@ -387,6 +477,12 @@ export async function settle(): Promise<void> {
   plain.clear();
   empty.clear();
   flagged.clear();
+  touchId.refuse(false);
+  money.reset();
+  (await import("../core/money/key.ts")).forgetKey();
+  (await import("../core/money/item.ts")).forgetItem();
+  (await import("../daemon/money.ts")).forgetMoney();
+  (await import("../daemon/money-rule.ts")).forgetNo();
   rmSync(touchLog, { force: true });
   rmSync(join(home, "audit.jsonl"), { force: true });
   // Also what a test of the wallet's own screens chose.

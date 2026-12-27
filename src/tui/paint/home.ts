@@ -143,7 +143,7 @@ const agentsSay = (a: Agents): string => {
 };
 function agentsLine(pg: Page, box: Box, a: Agents): void {
   const { cv, p } = pg, i = card(pg, box, p.quiet), y = box.y + Math.floor(box.h / 2);
-  const at = cv.text(i.l, y, "Agents", p.agents, { bold: true }) + 3, own = "their own wallet, test networks only", door = i.r - keySize("i", "Open");
+  const at = cv.text(i.l, y, "Agents", p.agents, { bold: true }) + 3, own = "with a wallet of their own", door = i.r - keySize("i", "Open");
   const end = cv.text(at, y, clip(agentsSay(a), door - 2 - at), p.text);
   key(cv, door, y, "i", "Open");
   if (end + 6 + own.length <= door) cv.right(door - 3, y, own, p.second);

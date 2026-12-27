@@ -117,6 +117,7 @@ const SAME_ON_ALL_CHAINS: Record<string, string> = {
   "0x1111111254eeb25477b68fb85ed929f73a960582": "1inch v5 Router",
   "0xdef1c0ded9bec7f1a1670819833240f027b25eff": "0x ExchangeProxy",
   "0xdef171fe48cf0115b1d80b88dc8eab59176fee57": "Paraswap v5 Router",
+  "0x0000000000001ff3684f28c67538d4d072c22734": "0x AllowanceHolder",
 };
 
 const PER_CHAIN_LABELS: Record<number, Record<string, string>> = {

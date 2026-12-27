@@ -3,9 +3,11 @@ import { faults, HOSTILE, lookOf, words, wrong } from "../../look/check.ts";
 import type { Look, Place } from "../../look/index.ts";
 import type { KuraChainConfig, PortfolioToken, WalletProfile } from "../../core/types.ts";
 import { BUNDLED_CHAINS } from "../../core/chains.ts";
-import { paintAgents, stopForm, type AgentsState, type Work } from "./agents.ts";
+import type { MoneyStatus } from "../../core/money/types.ts";
+import { paintAgents, stopForm, whyWords, type AgentsState, type Work } from "./agents.ts";
 import { paintKeys } from "./keys.ts";
 import { addressForm, detailsForm, inOrder, numberForm, paintNetworks, removeNetwork, type NetworksState, type Route } from "./networks.ts";
+import { closeForm, doneForm, FINGER, kindForm, KINDS, limitForm, makeForm, outForm, ruleOf, typedFrom, yours, type Typed } from "./money.ts";
 import { paintReceive } from "./receive.ts";
 import { ago, amount, dayOf, dollars } from "./says.ts";
 import { paintSend, planOf, type SendState } from "./send.ts";
@@ -185,4 +187,142 @@ describe("agents", () => {
     everywhere((l) => paintAgents(l, at, { ...s, form: stopForm({}) }), "Stop all agents?", "kura agents start", "Let them go on");
   });
   test("names from outside", () => hostile((look, h) => paintAgents(look, at, { ...s, coins: [{ name: h, amount: h }], work: [did(0, { agent: h.slice(0, 40), what: h, network: h.slice(0, 60), site: h.slice(0, 60), did: "refused", why: h.slice(0, 60) }), ...work] })));
+});
+
+describe("the agents' real money", () => {
+  const NOW = Math.floor(Date.now() / 1000), SHARE = { chainId: 8453, symbol: "POOL", amount: "1", money: false };
+  const on: MoneyStatus = {
+    exists: true, address: YOU, rule: { rule: "limit", daily: 2_500, on: [8453] }, usedDay: 1_610, usedAll: 1_610, left: 890, freeAt: NOW + 60, gone: 4, into: 1_000,
+    holdings: [{ chainId: 8453, symbol: "ETH", amount: "0.01", cents: 2_500, money: true }, { chainId: 8453, symbol: "USDC", amount: "19.98", cents: 1_998, money: true }, SHARE],
+    open: [{ chainId: 8453, symbol: "USDC", amount: "2", spender: ME, cents: 200 }], usable: [], whole: true,
+  };
+  const off: MoneyStatus = { exists: true, address: YOU, rule: { rule: "off", on: [] }, usedDay: 0, usedAll: 0, gone: 0, into: 0, holdings: [{ chainId: 8453, symbol: "ETH", amount: "0", cents: 0, money: true }], open: [], usable: [], whole: true };
+  const many: MoneyStatus = { ...on, open: Array.from({ length: 8 }, () => on.open[0]!), holdings: [...on.holdings, ...Array.from({ length: 14 }, (_, n) => ({ ...SHARE, symbol: `POOL${n}` }))] };
+  const stuck: MoneyStatus = { ...on, open: [], usable: ["one transaction over $10.02 is still on its way (number 3)"], waiting: 1 };
+  const work: Work[] = [
+    { ts: Date.now(), agent: "research", what: "Swap 10 USDC for 0.004 ETH", network: "Base", did: "sent", hash: HASH, money: true, usd: 10.02, gone: 10, fee: 0.02 },
+    ...["limit", "unlimited", "no_price", "bad_trade", "real_networks_off", "danger", "unreadable"].map((why, n): Work => ({ ts: Date.now() - n * 1e7, agent: "research", what: "Send 100 USDC", network: "Base", did: "refused", why, money: true })),
+    { ts: Date.now() - 9e7, agent: "research", what: "Deposit 5 USDC", network: "Base", did: "sent", hash: HASH, money: true, usd: 5, gone: 5, into: YOU, until: NOW + 900 },
+  ];
+  const s: AgentsState = { loaded: true, wallet: { address: ME, stopped: false }, coins: [{ name: "Sepolia", amount: "0.84 ETH", some: true }], work, on: 0, top: true, money: on };
+  const typed: Typed = { kind: "daily", daily: "40", total: "", ends: "2h" }, mine = Array.from({ length: 9 }, (_, n) => ({ name: `wallet-${n}`, address: ME }));
+  const states: Partial<AgentsState>[] = [
+    {}, { top: false }, { on: 8, top: false }, { money: off }, { money: { ...off, exists: false } }, { money: undefined }, { money: undefined, moneyWhy: LONG }, { money: { ...off, exists: false, error: LONG } }, { money: many }, { work: [] },
+    { money: { ...on, rule: { ...on.rule, total: 10_000, until: NOW + 99_999 }, usedAll: 9_999, left: 1 } }, { money: { ...on, rule: { rule: "none", on: [8453], until: NOW + 600 }, left: undefined } }, { money: { ...on, usedDay: 9_000, left: 0 } },
+    { money: { ...on, off: "kura was updated: the user has to set the limit again", left: 0 } }, { money: { ...on, lost: true } }, { money: { ...on, holdings: [], whole: undefined, error: LONG } }, { money: { ...on, usable: Array(9).fill("one signature over $10.00 can still be used until 14:05") } }, { money: { ...on, open: [{ ...on.open[0]!, until: NOW + 900 }], usable: ["one transaction over $10.02 is still on its way (number 3)"] } }, { wallet: { address: ME, stopped: true }, money: off }, { wallet: null, broken: "/home/someone/.kura/agents.json cannot be read" },
+    { moneyError: LONG }, { moneyBusy: "Off from now on. Writing it down." }, { error: LONG.slice(0, 110) },
+  ];
+  test("every state at every size", () => { for (const [n, more] of states.entries()) for (const p of n % 5 ? [at] : [at, full]) expect([more, ...faults((look) => paintAgents(look, p, { ...s, ...more }))]).toEqual([more]); }, 60_000);
+
+  const told = [{ error: LONG }, { busy: FINGER }];
+  test("every form at every size", () => {
+    for (const t of told) for (const form of [
+      stopForm({}, on), makeForm(t), ...KINDS.map((k) => kindForm(k.value, t)), ...KINDS.map((k) => limitForm(many, { ...typed, kind: k.value }, "ends", [8453], t)), limitForm(off, { ...typed, daily: "x", ends: "x" }, "daily", [8453], t),
+      ...[{}, t].flatMap((t) => [on, many].map((m) => limitForm({ ...m, lost: true }, { ...typed, total: "100" }, "ends", [8453], t))),
+      closeForm(on, t), closeForm(many, t), closeForm(stuck, t), closeForm({ ...many, waiting: 1, usable: stuck.usable }, t), outForm(on, undefined, 0, t), outForm(on, [], 0, t), ...[0, 4, 8].map((n) => outForm(on, mine, n, t)),
+      doneForm("It went to main", { ok: true, moved: many.holdings, left: Array.from({ length: 30 }, () => LONG) }),
+    ]) expect([form.title, ...faults((look) => paintAgents(look, at, { ...s, form, keys: [["enter", "Go on"], ["esc", "Back"]] }))]).toEqual([form.title]);
+  }, 60_000);
+
+  test("the rule, what is left and the way to turn it off are on the screen at every size", () => {
+    for (const look of [...SHOWN, [60, 14], [48, 16], [78, 24], [130, 29]].map(([w, h]) => lookOf(w!, h!))) {
+      const now = text(paintAgents(look, at, s));
+      for (const it of ["The agents' real money", "On", "$25 a day on Base", "$8.90, more at", "Real money off"]) expect(now).toContain(it);
+      expect(now).not.toMatch(/spent/i);
+    }
+    everywhere((l) => paintAgents(l, at, { ...s, wallet: { ...s.wallet!, stopped: true }, money: off }), "Stopped", "kura agents start");
+    everywhere((l) => paintAgents(l, at, { ...s, money: { ...on, off: "kura was updated: the user has to set the limit again" } }), "Off", "kura was updated: you have to set the");
+    everywhere((l) => paintAgents(l, at, { ...s, moneyError: "It could not be turned off." }), "It could not be turned off.");
+    everywhere((l) => paintAgents(l, at, { ...s, money: off }), "It signs nothing until you set a limit.");
+    everywhere((l) => paintAgents(l, at, { ...s, money: { ...off, exists: false } }), "Real money is off. m makes a wallet");
+  });
+  test("what is known about it, where there is room", () => {
+    const now = text(paintAgents(lookOf(192, 40), at, s));
+    for (const it of [YOU, "$16.10 of $25 in 24 hours", "2 USDC to 0x5A11...Feed, $2.00", "$44.98: 0.01 ETH, 19.98 USDC", "1 POOL. The limit does not hold for it.", "about $0.04 in 24 hours, $10.00 into protocols", "$10.02", "It counts $10.02: $10.00 really left, the fee was $0.02."]) expect(now).toContain(it);
+    const open = text(paintAgents(lookOf(192, 40), at, { ...s, money: { ...on, open: [{ ...on.open[0]!, until: NOW + 900 }], usable: ["one signature over $3.00 can still be used until 14:05"] } }));
+    for (const it of [/Feed, \$2\.00, until /, "One signature over $3.00 can still be used"]) expect(open).toMatch(it);
+    expect(text(paintAgents(lookOf(153, 31), at, { ...s, money: { ...on, error: "Base does not answer: is its node running?" } }))).toContain("Base does not answer.");
+  });
+  test("what no block took can be taken back too", () => {
+    everywhere((l) => paintAgents(l, at, { ...s, money: stuck }), "Take back");
+    const form = text(paintAgents(lookOf(153, 31), at, { ...s, form: closeForm(stuck, {}) }));
+    for (const it of ["Take back what is still on its way?", "One transaction over $10.02 is still on its way (number 3).", "Take it back"]) expect(form).toContain(it);
+    expect(closeForm({ ...stuck, open: on.open }, {}).title).toBe("Take back 1 approval and what is still on its way?");
+    expect(closeForm({ ...stuck, waiting: undefined }, {}).title).toBe("Take back 0 approvals?");
+    expect(doneForm("Done", { ok: true, closed: [{ chainId: 8453, nonce: 3, unclear: true }] }).lines).toEqual(["Taken back: transaction number 3, not confirmed yet."]);
+  });
+  test("why something was refused", () => {
+    const why = (n: number) => text(paintAgents(lookOf(192, 35), at, { ...s, on: n, top: false }));
+    expect(why(1)).toContain("Refused. It did not fit into the limit.");
+    expect(why(5)).toContain("Base is a real network, and real money was off for it then.");
+    for (const reason of ["limit", "unlimited", "no_price", "bad_trade"]) expect(whyWords(reason)).not.toContain("kura calls it");
+    expect(why(8)).toContain(`It counts $5.00: $5.00 went into ${YOU}, and nothing`);
+  });
+  test("what he types becomes a rule, or he reads why not", () => {
+    const rule = (more: Partial<Typed>) => ruleOf({ kind: "daily", daily: "", total: "", ends: "", ...more }, [8453], 1_000);
+    expect(rule({ daily: "$25" }).to).toEqual({ rule: "limit", daily: 2_500, on: [8453] });
+    expect(rule({ daily: " 12.5 ", total: "100", ends: "2h" })).toEqual({ to: { rule: "limit", daily: 1_250, total: 10_000, on: [8453], until: 8_200 }, forSeconds: 7_200 });
+    expect(rule({ kind: "total", daily: "7", total: "30" }).to).toEqual({ rule: "limit", total: 3_000, on: [8453] });
+    expect(rule({ kind: "none", daily: "7", ends: "30m" }).to).toEqual({ rule: "none", on: [8453], until: 2_800 });
+    for (const daily of ["", "0", "-1", "1,000", "1.234", "1e3", "ten"]) expect([daily, rule({ daily }).at]).toEqual([daily, "daily"]);
+    for (const [more, at] of [[{ daily: "1", total: "x" }, "total"], [{ daily: "1", ends: "2" }, "ends"], [{ daily: "1", ends: "0h" }, "ends"], [{ daily: "1", ends: "366d" }, "ends"], [{ kind: "none" }, "ends"], [{ kind: "total" }, "total"]] as const) expect(rule(more)).toMatchObject({ at, bad: expect.any(String) });
+    // It begins with what is set, and never ends later than that by itself.
+    expect(typedFrom({ rule: "limit", daily: 2_550, total: 100_000, on: [8453], until: 1_330 }, 1_000)).toEqual({ kind: "daily", daily: "25.50", total: "1000", ends: "5m" });
+    const day = 86_400;
+    for (const rule of ["limit", "none"] as const) for (const left of [1, 59, 60, 3_600, day, 6 * day, 7 * day, 30 * day, 365 * day]) {
+      const was = { rule, ...(rule === "limit" && { daily: 2_500 }), on: [8453], until: 1_000 + left }, { to, bad } = ruleOf(typedFrom(was, 1_000), [8453], 1_000);
+      expect([left, bad, to!.until! <= Math.max(was.until, 1_060), was.until - to!.until! < 3_600]).toEqual([left, undefined, true, true]);
+    }
+  });
+  test("a count that was lost is said", () => {
+    const words = "count was lost, so this day counts as used up", form = (m: MoneyStatus, more: Partial<Typed>) => text(paintAgents(lookOf(153, 31), at, { ...s, form: limitForm(m, { ...typed, ...more }, "daily", [8453], {}) }));
+    for (const money of [{ ...on, lost: true as const }, { ...off, lost: true as const, open: on.open }]) expect(text(paintAgents(lookOf(153, 31), at, { ...s, money }))).toContain(words);
+    expect([form({ ...on, lost: true }, {}).includes(words), form({ ...on, lost: true }, { kind: "total", total: "30" }).includes(words), form(on, {}).includes(words)]).toEqual([true, false, false]);
+  });
+  test("whether his finger is asked for, and all that is at risk", () => {
+    const says = (m: MoneyStatus, more: Partial<Typed>) => text(paintAgents(lookOf(153, 31), at, { ...s, form: limitForm(m, { ...typed, ends: "", ...more }, "daily", [8453], {}) }));
+    expect(says(on, {})).toContain("asked for, this allows more than now");
+    expect(says(on, { daily: "20" })).toContain("not asked for");
+    expect(says(on, { daily: "20" })).toContain("sign for $20 a day on Base");
+    expect(says(on, { kind: "none", ends: "1h" })).toContain("sign for everything on Base, until");
+    expect(says({ ...on, off: "x" }, { daily: "20" })).not.toContain("not asked for");
+    expect(says(on, {})).toContain("All of it is at risk, not only the limit");
+    expect(says({ ...on, holdings: [{ ...on.holdings[1]!, cents: 18_000 }] }, {})).toContain("$180.00. This is a lot");
+    // What went before counts for a new total, and what nobody could read is not nothing.
+    expect(says({ ...on, usedAll: 1_610 }, { total: "20" })).toContain("$16.10 of the $20 went before or are still open, $3.90 are left");
+    for (const holdings of [[], [on.holdings[0]!]]) expect(says({ ...on, holdings, whole: undefined }, {})).toContain("not all of it is known right now. All of it is at risk");
+  });
+  test("what the limit does not hold for, and that there is none", () => {
+    const form = (kind: Typed["kind"], total = "") => ({ ...s, form: limitForm(on, { ...typed, kind, total }, "ends", [8453], {}) });
+    for (const total of ["", "100"]) everywhere((l) => paintAgents(l, at, form("daily", total)), "What agents buy", "Set it");
+    for (const [w, h] of [[153, 31], [100, 30]] as const) for (const kind of ["daily", "total"] as const) expect(text(paintAgents(lookOf(w, h), at, form(kind, "100"))).replace(/\s+/g, " ")).toMatch(/What agents buy with it.*So put in only ETH, WETH.*USDC\..*Set it/);
+    const none = text(paintAgents(lookOf(153, 31), at, form("none")));
+    expect(none).toContain("All this holds for what agents do through kura.");
+    for (const it of ["The limit holds", "What agents buy"]) expect(none).not.toContain(it);
+  });
+  test("a transaction on its way is no trouble", () => {
+    const says = (more: Partial<Work>) => text(paintAgents(lookOf(192, 35), at, { ...s, work: [{ ...work[0]!, gone: undefined, fee: undefined, why: "unclear", nonce: 3, ...more }] }));
+    expect(says({})).toContain("On its way. It counts $10.02");
+    // Not after a while, and not when another one went instead.
+    for (const more of [{ ts: Date.now() - 130_000 }, { nonce: undefined }]) expect(says(more)).toContain("Nobody could say whether it arrived.");
+  });
+  test("each wallet's card says only what was done with it", () => {
+    const real = work.slice(0, 1), both = [...real, { ...real[0]!, agent: "shop-test", network: "Sepolia", money: undefined, usd: undefined }], card = (now: string) => now.slice(now.indexOf("The agents' test wallet"));
+    const wide = (work: Work[]) => card(text(paintAgents(lookOf(192, 40), at, { ...s, work })).split("\n").map((l) => l.slice(0, 76)).join("\n"));
+    expect(wide(both)).toContain("shop-test");
+    expect(wide(both)).not.toContain("research");
+    expect(wide(real)).not.toContain("sent today");
+    // In the plain column too.
+    expect(text(paintAgents(lookOf(60, 40), at, { ...s, work: real }))).not.toContain("1 sent");
+  });
+  test("where everything goes is shown whole", () => { everywhere((l) => paintAgents(l, at, { ...s, form: outForm(on, [{ name: "main", address: "0x5A11" }], 0, {}) }), "$44.98", "0x5A11"); });
+  test("what the daemon says to others is said to him", () => {
+    expect(["the user stopped the agents' wallet", "the time the user gave is over", "the limit was set for another wallet: the user sets the limit again with kura agents limit", "the user said no a moment ago: ask again in a minute"].map(yours)).toEqual([
+      "You stopped the agents' wallet.", "The time you gave is over.", "The limit was set for another wallet: you set the limit again with l.", "You said no a moment ago: try again in a minute."]);
+  });
+  test("names from outside", () => hostile((look, h) => paintAgents(look, at, { ...s, moneyError: h.length % 2 ? h : undefined, money: { ...on, error: h, holdings: [{ ...SHARE, symbol: h }, { ...on.holdings[0]!, symbol: h }], open: [{ ...on.open[0]!, symbol: h }] }, form: h.length % 3 ? closeForm({ ...on, open: [{ ...on.open[0]!, symbol: h }] }, { error: h }) : undefined })));
+  test("the keys have them all", () => {
+    for (const [w, h] of [...SHOWN, [120, 40]] as const) { const all = new Set<string>(); for (let from = 0; from < 60; from++) all.add(text(paintKeys(lookOf(w, h), at, from))); for (const it of ["Set its limit", "Real money off, at once", "Take back what is open", "Take everything out", "Stop them all", "Rejects too"]) expect(`${w} ${[...all].join()}`).toContain(it); }
+    expect(faults((look) => paintKeys(look, full, 1))).toEqual([]);
+  });
 });

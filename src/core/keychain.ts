@@ -119,7 +119,7 @@ export const WALLET_ACCOUNT = "key";
 // Without this, two dapp requests landing back-to-back would each spawn kura-signer get,
 // and the OS would queue or visually overlap the biometry sheets.
 let signerChain: Promise<unknown> = Promise.resolve();
-function signerLock<T>(fn: () => Promise<T>): Promise<T> {
+export function signerLock<T>(fn: () => Promise<T>): Promise<T> {
   const next = signerChain.then(fn, fn);
   signerChain = next.catch(() => undefined);
   return next;
@@ -295,11 +295,9 @@ export async function readAlchemyKey(): Promise<string> {
 // Ankr premium key, read from the stored rpc-url (https://rpc.ankr.com/<chain>/<key>).
 // Returns null when absent so callers can fall back to Alchemy.
 export async function readAnkrKey(): Promise<string | null> {
-  const rpcUrl = await readPassword(SVC_ANKR_RPC, "rpc-url");
-  if (!rpcUrl) return null;
-  const match = rpcUrl.match(/rpc\.ankr\.com\/[a-z0-9_]+\/([A-Za-z0-9_-]{20,})/);
-  return match ? match[1]! : null;
+  return ankrKeyOf((await readPassword(SVC_ANKR_RPC, "rpc-url")) ?? "") ?? null;
 }
+export const ankrKeyOf = (rpcUrl: string): string | undefined => /rpc\.ankr\.com\/[a-z0-9_]+\/([A-Za-z0-9_-]{20,})/.exec(rpcUrl)?.[1];
 
 export async function readEnvioToken(): Promise<string> {
   const v = await readPassword(SVC_ENVIO, "hypersync-token");
