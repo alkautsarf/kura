@@ -1,6 +1,7 @@
 import type { ActivityItem, Address, Hex } from "./types.ts";
 import { getKnownChain } from "./chains.ts";
-import { ownAddresses } from "./lookalike.ts";
+import { alike, ownAddresses, paidBefore } from "./lookalike.ts";
+import { moneyToken } from "./money/networks.ts";
 import { findHistory, type FoundTx } from "./history-sources.ts";
 import { getTokenMeta, getContractLabel } from "./token-meta.ts";
 import { describeTx } from "./decode-tx.ts";
@@ -100,7 +101,12 @@ export async function fetchActivity(q: { chainId: number; address: Address; limi
   // tiny inbound (1 wei native or 0 USDC) so the spoofed address pollutes
   // history. Next time the user copy-pastes from history they pick the wrong
   // address. Mark these as dust so the home view hides them.
-  return { items: markPoisonAttempts(grouped, (await ownAddresses()).map((it) => it.address.toLowerCase()), new Set(found.txs.filter((tx) => tx.from.toLowerCase() === me).map((tx) => tx.hash.toLowerCase()))).slice(0, limit), note };
+  const [own, paid] = await Promise.all([ownAddresses(), paidBefore(q.chainId)]);
+  const mine = new Set(found.txs.filter((tx) => tx.from.toLowerCase() === me).map((tx) => tx.hash.toLowerCase()));
+  // Any token can write a transfer in the name of this wallet, only not the ones
+  // whose code is known: with a signature, somebody else hands those in.
+  const real = (it: ActivityItem) => it.kind !== "erc20" || mine.has(it.hash.toLowerCase()) || (!isNothing(it) && !!it.token && !!moneyToken(q.chainId, it.token));
+  return { items: markPoisonAttempts(grouped, [...own.map((it) => it.address), ...paid].map((it) => it.toLowerCase()), real).slice(0, limit), note };
 }
 
 const isNothing = (it: ActivityItem): boolean => it.kind === "erc20" && /^0*$|^0x0*$/.test(it.value);
@@ -139,16 +145,15 @@ function similarToAny(addr: string, refs: Set<string>): { hit: boolean; chars: n
   return { hit: bestChars >= 3, chars: bestChars };
 }
 
-function markPoisonAttempts(items: ActivityItem[], own: string[], mine: Set<string>): ActivityItem[] {
+function markPoisonAttempts(items: ActivityItem[], known: string[], real: (it: ActivityItem) => boolean): ActivityItem[] {
   const recipients = new Set<string>();
   for (const it of items) {
-    // Anybody can write a transfer of nothing in the name of this wallet.
-    if (it.direction === "out" && it.to && (mine.has(it.hash.toLowerCase()) || !isNothing(it))) recipients.add(it.to.toLowerCase());
+    if (it.direction === "out" && it.to && real(it)) recipients.add(it.to.toLowerCase());
   }
   const hasRecentSends = recipients.size > 0;
-  for (const address of own) recipients.add(address);
+  for (const address of known) if (address) recipients.add(address);
   for (const it of items) {
-    const faked = it.direction === "out" && isNothing(it) && !mine.has(it.hash.toLowerCase());
+    const faked = it.direction === "out" && !real(it);
     if (!faked && (it.direction !== "in" || !(it.isDust || isSmallInbound(it)))) continue;
     const other = faked ? it.to : it.from;
     if (!other) continue;
@@ -157,11 +162,12 @@ function markPoisonAttempts(items: ActivityItem[], own: string[], mine: Set<stri
     //     recent outbound recipients or our own wallets (vanity-grind poisoning).
     //  2. Tiny inbound that arrives while we're actively sending (blind dust
     //     spray that polluters fan out to anyone with recent activity).
-    const sim = similarToAny(other, recipients);
+    // One that names an amount may still be real, so it has to be alike at both ends.
+    const sim = faked && !isNothing(it) && ![...recipients].some((known) => alike(other, known)) ? { hit: false, chars: 0 } : similarToAny(other, recipients);
     if (sim.hit) {
       it.isDust = true;
       it.description = `${it.description ?? ""} [poison ${sim.chars}-char match]`.trim();
-    } else if (faked || (hasRecentSends && !it.isDust)) {
+    } else if (faked ? isNothing(it) : hasRecentSends && !it.isDust) {
       it.isDust = true;
       it.description = `${it.description ?? ""} [dust spray]`.trim();
     }

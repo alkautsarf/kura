@@ -1,3 +1,4 @@
+import { toFunctionSelector } from "viem";
 import { agentsWallet, readAgentsLog } from "./agents.ts";
 import { readAudit } from "./audit-log.ts";
 import { networkKind } from "./chains.ts";
@@ -11,6 +12,38 @@ const hex = (address: string) => address.toLowerCase().replace(/^0x/, "");
 export function alike(one: string, other: string): boolean {
   const [a, b] = [hex(one), hex(other)];
   return a.length === 40 && b.length === 40 && a !== b && a.slice(0, 3) === b.slice(0, 3) && a.slice(-3) === b.slice(-3);
+}
+
+// Every address that a call names, wherever it stands: the one who gets what a swap
+// gives, an operator, somebody inside of a multicall. Some of it is no address but
+// a number: nothing known looks like that.
+export function namedIn(data: string): string[] {
+  const found = new Set<string>(), text = data.toLowerCase();
+  // A call inside of another one begins 4 bytes later than a word would.
+  for (let i = 2; i + 64 <= text.length; i += 8) {
+    const word = text.slice(i, i + 64);
+    if (/^0{24}(?!000)/.test(word)) found.add(`0x${word.slice(24)}`);
+  }
+  return [...found];
+}
+// The same for typed data, as it was given: text or already read.
+export function namedInTyped(data: unknown): string[] {
+  let read = data;
+  if (typeof data === "string") try { read = JSON.parse(data); } catch { return []; }
+  const all = (JSON.stringify(read) ?? "").match(/0x[0-9a-fA-F]{40,}/g) ?? [];
+  return [...new Set(all.flatMap((it) => (it.length === 42 ? [it.toLowerCase()] : namedIn(it))))];
+}
+
+// Calls that only take a permission back, by the word that has to be zero for it.
+const BACK = new Map(Object.entries({
+  "approve(address,uint256)": 1, "approve(address,address,uint160,uint48)": 2, "setApprovalForAll(address,bool)": 1,
+  "allow(address,bool)": 1, "setAuthorization(address,bool)": 1, "setOperator(address,bool)": 1, "approveDelegation(address,uint256)": 1,
+  "decreaseAllowance(address,uint256)": -1, "decreaseApproval(address,uint256)": -1, "cancelAuthorization(address,bytes32,uint8,bytes32,bytes32)": -1,
+  "lockdown((address,address)[])": -1, "invalidateNonces(address,address,uint48)": -1, "invalidateUnorderedNonces(uint256,uint256)": -1,
+}).map(([signature, word]) => [toFunctionSelector(`function ${signature}`) as string, word]));
+export function takesBack(data: string, value: bigint | undefined): boolean {
+  const word = BACK.get(data.slice(0, 10).toLowerCase()), at = 10 + 64 * (word ?? 0);
+  return value === 0n && word !== undefined && (word < 0 || /^0{64}$/.test(data.slice(at, at + 64)));
 }
 
 export interface Known { address: string; name?: string }

@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.3] - 2026-12-28
+
+### Changed
+- The warning of an address that only looks like a known one covers every address a call or a signature names: who gets what a swap gives, who receives an NFT, somebody inside of a multicall or an order.
+- The history does not take a transfer for one of yours because a token says so.
+- Agents can take a permission back from everybody, also from an address on a list of bad ones.
+
 ## [0.6.2] - 2026-12-28
 
 ### Added
@@ -261,6 +268,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `encodeErc20Transfer(to, amount)` extracted to `core/decode-tx.ts`; CLI and TUI now share one ERC20 transfer encoder.
 - `DEFAULT_HOT_CAPABILITIES` constant + `mergeChains(hot)` helper added to `core/chains.ts` so CLI and TUI add flows can't drift on capability defaults.
 
+[0.6.3]: https://github.com/alkautsarf/kura/releases/tag/v0.6.3
 [0.6.2]: https://github.com/alkautsarf/kura/releases/tag/v0.6.2
 [0.6.1]: https://github.com/alkautsarf/kura/releases/tag/v0.6.1
 [0.6.0]: https://github.com/alkautsarf/kura/releases/tag/v0.6.0

@@ -1,7 +1,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { recoverMessageAddress, recoverTypedDataAddress, stringToHex, type Hex } from "viem";
+import { encodeFunctionData, parseAbi, recoverMessageAddress, recoverTypedDataAddress, stringToHex, type Hex } from "viem";
 import { run as kuraAgents } from "../cli/commands/agents.ts";
 import { agentsWallet, readAgentsLog, startAgents, stopAgents } from "../core/agents.ts";
 import { upsertWallet } from "../core/config.ts";
@@ -843,6 +843,10 @@ describe("what is refused", () => {
     // Whose the other one is, it does not say.
     expect((await send(USDC, calls("transfer", like(main), ONE / 10n ** 12n))).error).not.toMatch(new RegExp(`${main}|main`, "i"));
     expect((await send(USDC, calls("approve", like(main), 0n))).reason).not.toBe("danger");
+    // Without an end at Permit2 it still lets somebody take, and so does a delegation.
+    for (const [to, abi, args] of [[PERMIT2, "function approve(address,address,uint160,uint48)", [USDC, like(main), 1n, 0]], [SHARE, "function approveDelegation(address,uint256)", [like(main), 1n]]] as const) {
+      expect((await send(to, encodeFunctionData({ abi: parseAbi([abi] as never), args } as never))).reason).toBe("danger");
+    }
     expect(await signs(payment(1, like(main)))).toMatchObject({ reason: "danger" });
     // Also one that agents paid before.
     const shop = "0x7a11000000000000000000000000000000005707";
@@ -862,6 +866,8 @@ describe("what is refused", () => {
     expect((await approve(USDC, 1, UNISWAP)).decision).toBe("approve");
     flagged.add(OTHER);
     expect((await approve(USDC, 1, OTHER)).reason).toBe("danger");
+    // What they have can always be taken back.
+    expect((await approve(USDC, 0, OTHER)).decision).toBe("approve");
   });
 
   test("an NFT that leaves inside another call", async () => {

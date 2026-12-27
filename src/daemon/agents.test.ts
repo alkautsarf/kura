@@ -1,7 +1,7 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, readFileSync, rmSync, writeFileSync, mkdirSync, utimesSync } from "node:fs";
 import { join } from "node:path";
-import { encodeFunctionData, erc20Abi, parseTransaction, recoverMessageAddress, recoverTransactionAddress, recoverTypedDataAddress, stringToHex, type Hex } from "viem";
+import { encodeFunctionData, erc20Abi, parseAbi, parseTransaction, recoverMessageAddress, recoverTransactionAddress, recoverTypedDataAddress, stringToHex, type Hex } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { counted, ask, audit, call, chain, grant, home, keychain, settle, simulation, SITE, startDaemon, terminal, touchId, until, wallets, web, writeState } from "../testing/stand-ins.ts";
 import { forgetNumbers } from "../core/signer.ts";
@@ -225,6 +225,10 @@ describe("nothing leads from one wallet to the other", () => {
     for (const [what, body] of Object.entries({
       "coin": { payload: { to: fake, value: "0x1" } }, "coin with data": { payload: { to: fake, value: "0x1", data: "0x00" } },
       "a token": { payload: erc20("transfer", fake, 1n) }, "a token, from": { payload: erc20("transferFrom", ME, fake, 1n) }, "an approval": { payload: erc20("approve", fake, 1n) },
+      "who gets what a swap gives": { payload: { to: TOKEN, data: encodeFunctionData({ abi: parseAbi(["function multicall(bytes[])", "function exactInput((bytes path, address recipient, uint256 amountIn))"]), functionName: "multicall", args: [[encodeFunctionData({ abi: parseAbi(["function exactInput((bytes path, address recipient, uint256 amountIn))"]), args: [{ path: "0x12", recipient: fake, amountIn: 5n }] })]] }) } },
+      "an NFT": { payload: { to: TOKEN, data: encodeFunctionData({ abi: parseAbi(["function safeTransferFrom(address,address,uint256)"]), args: [ME, fake, 7n] }) } },
+      "coin along with a permission taken back": { payload: { ...erc20("approve", ME, 0n), to: fake, value: "0x1" } },
+      "somebody inside of typed data": { kind: "eth_signTypedData_v4", payload: { params: [ME, JSON.stringify({ ...typed, primaryType: "Order", types: { Order: [{ name: "receiver", type: "address" }] }, message: { receiver: fake } })] } },
       "a payment by signature": { kind: "eth_signTypedData_v4", payload: { params: [ME, JSON.stringify(typed)] } },
     })) test(what, async () => { expect(await found(body)).toEqual({ level: "danger", message: said.toLowerCase() }); });
 

@@ -240,13 +240,13 @@ test("coin that comes back from a call is part of what the call did", async () =
   expect(items[2]!.value).toBe("3000000000000000000");
 });
 
-test("a transfer of nothing that looks like somebody he knows", async () => {
+test("a transfer that looks like somebody he knows", async () => {
   const SHOP = "0x7a11000000000000000000000000000000005707", LIKE = "0x7a11999999999999999999999999999999995707", MINE = `${ME.slice(0, 8)}${"9".repeat(26)}${ME.slice(-8)}`;
   const none = (n: number, from: string, to: string) => ({ transactionHash: hash(n), blockHeight: n, timestamp: AT + n, contractAddress: TOKEN, valueRawInteger: "0", fromAddress: from, toAddress: to });
   ankr({
     txs: [{ hash: hash(1), blockNumber: "0x1", timestamp: `0x${AT.toString(16)}`, from: ME, to: SHOP, value: "0xde0b6b3a7640000", input: "0x" }],
     // The second is written in his name by somebody else.
-    transfers: [none(5, LIKE, ME), none(4, ME, LIKE), none(3, MINE, ME)],
+    transfers: [none(5, LIKE, ME), { ...none(4, ME, LIKE), valueRawInteger: "5000000" }, none(3, MINE, ME)],
   });
   const { items } = await list();
   expect(items.map((i) => [i.hash, i.isDust, /\[poison \d+-char match\]/.test(i.description ?? "")])).toEqual([[hash(5), true, true], [hash(4), true, true], [hash(3), true, true], [hash(1), undefined, false]] as never);

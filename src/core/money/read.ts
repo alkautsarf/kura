@@ -206,5 +206,5 @@ export async function readTx(tx: MoneyTx, around: Around): Promise<ReadCost> {
   }
   const free = money ? callOf(MONEY_FREE, data) : undefined;
   if (money && !free) throw unreadable();
-  return cost({ kind: "call", what: `Call ${free?.name ?? data.slice(0, 10)} on ${nameOf(chainId, to)}`, who: [to] });
+  return cost({ kind: "call", what: `Call ${free?.name ?? data.slice(0, 10)} on ${nameOf(chainId, to)}`, who: everything ? [to, everything.args[0] as Address] : [to] });
 }

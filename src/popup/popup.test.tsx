@@ -230,12 +230,12 @@ describe("a key that was meant for something else", () => {
 
   for (const answer of ["a", "r", "ESCAPE"]) {
     test(`does not answer right after another key: ${answer}`, async () => {
-      const p = await draw(detail(), async () => null, { quietMs: 200 });
+      const p = await draw(detail(), async () => null, { quietMs: 1_000 });
       for (const key of ["x", answer]) await p.press(key);
       await Bun.sleep(150);
       expect(await p.press(answer)).toContain("One moment");
       expect(p.seen.decided).toEqual([]);
-      await Bun.sleep(230);
+      await Bun.sleep(1_050);
       await p.press(answer);
       await Bun.sleep(30);
       expect(p.seen.decided).toEqual([answer === "a" ? "approve" : "reject"]);

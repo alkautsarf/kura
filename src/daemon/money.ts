@@ -3,7 +3,7 @@ import { agentsWallet, logAgents, type AgentsEntry } from "../core/agents.ts";
 import { errorWords } from "../core/error-words.ts";
 import { addressSecurity } from "../core/goplus.ts";
 import { behind, lost, notAllowed, OVER, readItem, whyOff, writeItem } from "../core/money/item.ts";
-import { lookalikeOf, ownAddresses, paidBefore } from "../core/lookalike.ts";
+import { lookalikeOf, namedIn, namedInTyped, ownAddresses, paidBefore, takesBack } from "../core/lookalike.ts";
 import { moneyAccount, moneyAddress } from "../core/money/key.ts";
 import { count, left, onTheirWay, refusal, setRule, SLOT, switchOff, without } from "../core/money/ledger.ts";
 import { lockHeld, OTHER_DAEMON } from "../core/money/lock.ts";
@@ -268,7 +268,7 @@ async function sign(job: Job): Promise<{ did: "signed"; answer: MoneyAnswer }> {
   } else cost = readSignIn(ask.message ?? "", { wallet: address, site: ask.site, on: item.on });
   const { cents, allows, until } = cost, [allow] = allows;
   about.what = cost.what;
-  await lookalikes(chainId, who);
+  await lookalikes(chainId, [...who, ...(ask.typed === undefined ? [] : (namedInTyped(ask.typed) as Address[]))]);
   await lists(ask, who);
   const no = refusal(item, seen.now, cents, allows.length);
   if (no) throw no;
@@ -295,9 +295,10 @@ async function transact(job: Job, wanted: Wanted): Promise<{ did: "sent"; answer
   const tx = await filled(wanted, seen, address, replaces, offerOf(item, chainId));
   const read = await readTx(tx, around);
   about.what = read.what;
-  // To take a permission back is always fine.
-  if (read.kind !== "allows" || read.cents || read.allows.length) await lookalikes(chainId, read.who);
-  const [tried, fee] = await Promise.all([trial(tx, read, around, { open: item.open, replaces }), feeCents(tx, around), lists(ask, read.who)]);
+  // To take a permission back is always fine, whoever has it.
+  const back = takesBack(tx.data, tx.value);
+  if (!back) await lookalikes(chainId, [...read.who, ...(namedIn(tx.data) as Address[])]);
+  const [tried, fee] = await Promise.all([trial(tx, read, around, { open: item.open, replaces }), feeCents(tx, around), lists(ask, back ? [] : read.who)]);
   about.what = tried.what;
   const cents = tried.cents + fee, [allow] = tried.allows, opens = tried.allows.filter((it) => it.until === undefined).length, no = refusal(item, seen.now, cents, opens);
   if (no) throw no;

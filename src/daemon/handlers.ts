@@ -11,7 +11,7 @@ import {
 } from "../core/config.ts";
 import { loadAllChains, getKnownChain, isLocalChain, reloadHotChains } from "../core/chains.ts";
 import { agentName, isAgentsAddress } from "../core/agents.ts";
-import { lookalikeFinding, sentToBefore } from "../core/lookalike.ts";
+import { lookalikeFinding, namedIn, namedInTyped, sentToBefore, takesBack } from "../core/lookalike.ts";
 import { isMoneyAddress } from "../core/money/key.ts";
 import { claim, decide, enqueue, enrich, get, list as listPending, reset as resetPending, withdraw, type Decision } from "./requests.ts";
 import { clearProviderKeys, hasAnkrAdvanced } from "../core/providers.ts";
@@ -428,8 +428,9 @@ export const handleRequestsCreate: JsonHandler = async (req) => {
     ? describeTypedData((body.payload.params as unknown[] | undefined)?.[1], body.chainId).catch(() => ({ allows: "unknown" as const, spender: undefined, details: undefined }))
     : Promise.resolve(undefined);
   // Everybody who gets or may take something. To take a permission back is fine.
-  const warnedPromise = Promise.all([semanticPromise, typedPromise]).then(([semantic, typed]) => (semantic?.allows === "none" || typed?.allows === "none" ? undefined
-    : lookalikeFinding(body.chainId, [typed?.spender, typed?.details?.to as string | undefined, semantic?.spender?.address, semantic?.recipient?.address, isWrite ? to : undefined]))).catch(() => undefined);
+  const warnedPromise = Promise.all([semanticPromise, typedPromise]).then(([semantic, typed]) => ((isWrite ? takesBack(data, weiOf(value)) : typed?.allows === "none") ? undefined
+    : lookalikeFinding(body.chainId, isWrite ? [to, semantic?.spender?.address, semantic?.recipient?.address, ...namedIn(data)]
+      : typed ? [typed.spender, typed.details?.to as string | undefined, ...namedInTyped((body.payload.params as unknown[] | undefined)?.[1])] : []))).catch(() => undefined);
   warnedPromise.then((warned) => { if (warned) enrich(pending.id, { warned }); });
 
   const preprocessPromise = (async () => {
