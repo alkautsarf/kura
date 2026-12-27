@@ -6,14 +6,18 @@ import { forgetKey, isMoneyAddress, makeKey, moneyWallet } from "./key.ts";
 import { count, newItem, setRule } from "./ledger.ts";
 import { dropLock, takeLock } from "./lock.ts";
 import type { Item, Open } from "./types.ts";
+import { FIRST, purse } from "./purse.ts";
+
+const mine = purse(FIRST);
 
 const A = "0x00000000000000000000000000000000000000aa", T = 1_798_317_084;
-const item: Item = { ...setRule(newItem(A, "", T), { rule: "limit", daily: 2000, on: [8453] }, { address: A, stop: "", now: T, counts: [] }), next: [[8453, 7]] };
+const written: Item = { ...setRule(newItem(A, "", T), { rule: "limit", daily: 2000, on: [8453] }, { address: A, stop: "", now: T, counts: [] }), next: [[8453, 7]] };
+const item = written;
 beforeEach(settle);
 afterEach(settle);
 
 const seal = Buffer.alloc(32, 7);
-const onDisk = () => readFileSync(itemPath(), "utf8");
+const onDisk = () => readFileSync(itemPath(mine), "utf8");
 // As a kura that has just started: it knows neither the key nor the count.
 const again = () => { forgetKey(); forgetItem(); };
 
@@ -30,65 +34,65 @@ describe("the file", () => {
   });
 
   test("does not exist without a wallet", async () => {
-    expect(await readItem()).toBe("missing");
-    await expect(writeItem(item)).rejects.toMatchObject({ reason: "no_such_wallet" });
+    expect(await readItem(mine)).toBe("missing");
+    await expect(writeItem(mine, item)).rejects.toMatchObject({ reason: "no_such_wallet" });
   });
 
   test("is only for him, is read after a new start, and costs the Keychain one call", async () => {
-    await makeKey();
-    await writeItem(item);
-    expect(statSync(itemPath()).mode & 0o777).toBe(0o600);
-    expect(await readItem()).toEqual(item);
+    const item = { ...written, address: await makeKey(mine) };
+    await writeItem(mine, item);
+    expect(statSync(itemPath(mine)).mode & 0o777).toBe(0o600);
+    expect(await readItem(mine)).toEqual(item);
     again();
     const before = money.calls().length;
-    for (let i = 0; i < 3; i++) expect(await readItem()).toEqual(item);
-    await writeItem({ ...item, sum: 5 });
-    expect(await readItem()).toEqual({ ...item, sum: 5 });
+    for (let i = 0; i < 3; i++) expect(await readItem(mine)).toEqual(item);
+    await writeItem(mine, { ...item, sum: 5 });
+    expect(await readItem(mine)).toEqual({ ...item, sum: 5 });
     expect(money.calls().slice(before)).toEqual(["read"]);
   });
 
   test("tells missing from unreadable", async () => {
-    await makeKey();
-    expect(await readItem()).toBe("missing");
-    await writeItem(item);
+    const item = { ...written, address: await makeKey(mine) };
+    expect(await readItem(mine)).toBe("missing");
+    await writeItem(mine, item);
     const value = onDisk();
     for (const fresh of [false, true]) {
       if (fresh) again();
-      writeFileSync(itemPath(), value.replace('"daily":2000', '"daily":9000'));
-      expect(await readItem()).toBe("unreadable");
-      writeFileSync(itemPath(), value.slice(0, 100));
-      expect(await readItem()).toBe("unreadable");
-      rmSync(itemPath());
-      expect(await readItem()).toBe("missing");
-      writeFileSync(itemPath(), value);
-      expect(await readItem()).toEqual(item);
+      writeFileSync(itemPath(mine), value.replace('"daily":2000', '"daily":9000'));
+      expect(await readItem(mine)).toBe("unreadable");
+      writeFileSync(itemPath(mine), value.slice(0, 100));
+      expect(await readItem(mine)).toBe("unreadable");
+      rmSync(itemPath(mine));
+      expect(await readItem(mine)).toBe("missing");
+      writeFileSync(itemPath(mine), value);
+      expect(await readItem(mine)).toEqual(item);
     }
   });
 
   test("is not written over one that somebody else wrote, only when the user sets it anew", async () => {
-    await makeKey();
-    await writeItem(item);
-    writeFileSync(itemPath(), "another");
-    await expect(writeItem({ ...item, sum: 5 })).rejects.toMatchObject({ reason: "unreachable", message: expect.stringContaining("something else changed it") });
+    const item = { ...written, address: await makeKey(mine) };
+    await writeItem(mine, item);
+    writeFileSync(itemPath(mine), "another");
+    await expect(writeItem(mine, { ...item, sum: 5 })).rejects.toMatchObject({ reason: "unreachable", message: expect.stringContaining("something else changed it") });
     expect(onDisk()).toBe("another");
-    await writeItem({ ...item, sum: 5 }, true);
-    expect(await readItem()).toEqual({ ...item, sum: 5 });
+    await writeItem(mine, { ...item, sum: 5 }, true);
+    expect(await readItem(mine)).toEqual({ ...item, sum: 5 });
     // The daemon that has the lock holds on to what it read first.
     const value = onDisk();
     again();
     takeLock();
     try {
-      await readItem();
-      writeFileSync(itemPath(), encode(item, (await moneyWallet())!.seal));
-      expect(await readItem()).toBe("unreadable");
-      writeFileSync(itemPath(), value);
-      expect(await readItem()).toEqual({ ...item, sum: 5 });
+      await readItem(mine);
+      writeFileSync(itemPath(mine), encode(item, (await moneyWallet(mine))!.seal));
+      expect(await readItem(mine)).toBe("unreadable");
+      writeFileSync(itemPath(mine), value);
+      expect(await readItem(mine)).toEqual({ ...item, sum: 5 });
     } finally { dropLock(); }
   });
 
   test("names the wallet, also before anybody needed its key", async () => {
-    const address = await makeKey();
-    await writeItem({ ...item, address });
+    const address = await makeKey(mine);
+    await writeItem(mine, { ...item, address });
     again();
     const before = money.calls().length;
     expect([isMoneyAddress(address), isMoneyAddress(address.toLowerCase()), isMoneyAddress(A), isMoneyAddress(undefined)]).toEqual([true, true, false, false]);
@@ -96,44 +100,46 @@ describe("the file", () => {
   });
 
   test("an older one does not count while kura runs, and afterwards the network tells", async () => {
-    const address = await makeKey();
+    const address = await makeKey(mine);
     const older = { ...item, address }, newer = count(older, 8453, { cents: 500, allows: [], what: "x" }, T, { nonce: 7, fee: 1 });
-    await writeItem(older);
+    await writeItem(mine, older);
     const value = onDisk();
-    await writeItem(newer);
-    writeFileSync(itemPath(), value);
-    expect(await readItem()).toBe("unreadable");
+    await writeItem(mine, newer);
+    writeFileSync(itemPath(mine), value);
+    expect(await readItem(mine)).toBe("unreadable");
     again();
-    expect(await readItem()).toEqual(older);
+    expect(await readItem(mine)).toEqual(older);
     expect(behind(older, [[8453, 8]])).toEqual([8453]);
   });
 
   test("of another key does not count", async () => {
-    await makeKey();
-    await writeItem(item);
+    const item = { ...written, address: await makeKey(mine) };
+    await writeItem(mine, item);
     money.set("kura-agents-money key", null);
     again();
-    await makeKey();
-    expect(await readItem()).toBe("unreadable");
+    await makeKey(mine);
+    expect(await readItem(mine)).toBe("unreadable");
+    // And is never written with the one of another wallet.
+    await expect(writeItem(mine, item, true)).rejects.toMatchObject({ reason: "unreachable", message: expect.stringContaining("the count of another wallet") });
   });
 
   test("is not written with numbers that could not be read again", async () => {
-    await makeKey();
-    await writeItem(item);
-    for (const change of [{ sum: NaN }, { sum: 2 ** 53 }, { open: [["t", 8453, "", "", "0", 2 ** 60, 7]] as Open[] }]) await expect(writeItem({ ...item, ...change })).rejects.toMatchObject({ reason: "unreadable" });
-    expect(await readItem()).toEqual(item);
+    const item = { ...written, address: await makeKey(mine) };
+    await writeItem(mine, item);
+    for (const change of [{ sum: NaN }, { sum: 2 ** 53 }, { open: [["t", 8453, "", "", "0", 2 ** 60, 7]] as Open[] }]) await expect(writeItem(mine, { ...item, ...change })).rejects.toMatchObject({ reason: "unreadable" });
+    expect(await readItem(mine)).toEqual(item);
   });
 
   test("when it cannot be written, nothing goes on, and what was there stays", async () => {
-    await makeKey();
-    await writeItem(item);
-    mkdirSync(`${itemPath()}.tmp`);
+    const item = { ...written, address: await makeKey(mine) };
+    await writeItem(mine, item);
+    mkdirSync(`${itemPath(mine)}.tmp`);
     try {
-      await expect(writeItem({ ...item, sum: 5 })).rejects.toMatchObject({ reason: "unreachable" });
+      await expect(writeItem(mine, { ...item, sum: 5 })).rejects.toMatchObject({ reason: "unreachable" });
     } finally {
-      rmdirSync(`${itemPath()}.tmp`);
+      rmdirSync(`${itemPath(mine)}.tmp`);
     }
-    expect(await readItem()).toEqual(item);
+    expect(await readItem(mine)).toEqual(item);
   });
 });
 

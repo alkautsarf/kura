@@ -1,4 +1,4 @@
-import { lookAgain, noticeStop } from "./money.ts";
+import { everyMoney, lookAgain, noticeStop } from "./money.ts";
 import { start } from "./server.ts";
 import { reloadHotChains } from "../core/chains.ts";
 import { waitForLock } from "../core/money/lock.ts";
@@ -12,7 +12,7 @@ export async function run(): Promise<void> {
   }
   console.log(`pid ${process.pid}`);
   // The agents' real money belongs to one daemon at a time.
-  waitForLock(() => { lookAgain(); void noticeStop(); });
+  waitForLock(() => { lookAgain(); void everyMoney().then(noticeStop).catch(() => {}); });
   const shutdown = async (signal: string) => {
     console.log(`\nreceived ${signal}, stopping daemon`);
     await handle.stop();

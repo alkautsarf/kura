@@ -11,7 +11,7 @@ import { Refusal } from "./refusal.ts";
 
 // When the count was lost: what the log and the networks still know.
 
-export const isLost = ({ item, address, looks }: Pick<State, "item" | "address" | "looks">): boolean => typeof item === "string" || item.address !== address || behind(item, looks.map((l) => [l.chainId, l.count])).length > 0;
+export const isLost = ({ item, wallet, looks }: Pick<State, "item" | "wallet" | "looks">): boolean => typeof item === "string" || item.address !== wallet.address || behind(item, looks.map((l) => [l.chainId, l.count])).length > 0;
 
 const pairOf = ([, chain, token, spender]: Open) => `${chain} ${token} ${spender}`.toLowerCase();
 
@@ -32,7 +32,7 @@ function heldBy({ chainId = 0, allowed, did, until, nonce, usd = 0 }: AgentsEntr
 // The count anew: off, with all that is still open. `all`: not without an answer
 // about each approval of money, else those are open as they were logged.
 export async function recovered(now: State, log: AgentsEntry[], all = true): Promise<Item> {
-  const { address, stop } = now, counts = now.looks.map((l): [number, number] => [l.chainId, l.count]);
+  const { wallet, stop } = now, { address } = wallet, counts = now.looks.map((l): [number, number] => [l.chainId, l.count]);
   const item = setRule(typeof now.item === "string" ? null : now.item, { rule: "off", on: [] }, { address, stop, now: now.now, counts, lost: true });
   const open = [...item.open];
   // What an older count knows of it too is there once, with the larger amount.
@@ -66,7 +66,7 @@ export async function recovered(now: State, log: AgentsEntry[], all = true): Pro
       const it: Open = raw ? ["a", chainId, token, spender, String(raw), 0, -1, sure && agree ? said.at.block : Number(seen!.block)]
         : ["a", chainId, token, spender, String(of.reduce((sum, o) => sum + BigInt(o[4]), 0n)), of.reduce((sum, o) => sum + o[5], 0), Math.max(...of.map((o) => (o[0] === "a" ? o[6] : -1)))];
       // Without a price it is asked for again before a rule is set.
-      const around = seen && aroundOf(item, seen, address, true);
+      const around = seen && aroundOf(item, seen, wallet, true);
       if (raw && around) it[5] = await tokenOf(around, token as Address).then((t) => (t ? centsOf(around, t, raw) : 0)).catch(() => 0);
       if (known < 0) open.push(it); else if (BigInt(open[known]![4]) < BigInt(it[4])) open[known] = it;
     }

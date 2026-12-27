@@ -7,8 +7,8 @@ import { getKnownChain } from "../../core/chains.ts";
 import { copyToClipboard } from "../../core/clipboard.ts";
 import { listWallets } from "../../core/config.ts";
 import { errorWords, tooOld } from "../../core/error-words.ts";
-import { itemPath } from "../../core/money/item.ts";
 import { MONEY } from "../../core/money/networks.ts";
+import { EVERY, FIRST, itemPath, nameIn, purse } from "../../core/money/purse.ts";
 import type { MoneyStatus } from "../../core/money/types.ts";
 import { PATH_AGENTS, PATH_AGENTS_LOG } from "../../core/paths.ts";
 import { withTimeout } from "../../core/promise.ts";
@@ -65,7 +65,7 @@ export function AgentsView(props: ViewProps & { onClose: () => void }) {
   async function readWork(): Promise<void> {
     const all = await readAgentsLog().catch(() => []), here = work()[selected()]?.ts, before = work().length;
     const next = all.filter((e) => Number.isFinite(Date.parse(e.ts))).reverse().map((e): Entry => ({
-      ts: Date.parse(e.ts), money: e.wallet === "money", usd: e.usd, gone: e.gone, fee: e.fee, into: e.into, until: e.until, agent: String(e.agent), what: String(e.what), site: e.site, did: e.did, hash: e.txHash, why: e.reason, nonce: e.nonce, chainId: e.chainId,
+      ts: Date.parse(e.ts), money: nameIn(e.wallet) !== undefined, purse: nameIn(e.wallet), usd: e.usd, gone: e.gone, fee: e.fee, into: e.into, until: e.until, agent: String(e.agent), what: String(e.what), site: e.site, did: e.did, hash: e.txHash, why: e.reason, nonce: e.nonce, chainId: e.chainId,
       network: e.chainId ? getKnownChain(e.chainId)?.name ?? `network ${e.chainId}` : undefined,
     }));
     setWork(next);
@@ -98,6 +98,8 @@ export function AgentsView(props: ViewProps & { onClose: () => void }) {
   // --- the real money, which only the daemon touches ---
 
   const [money, setMoney] = createSignal<MoneyStatus>();
+  // The one on the screen, which is also the one that everything he does here is for.
+  const which = () => money()?.name || FIRST, pathOf = (name: string) => (name === FIRST ? "/agents/money" : `/agents/money/${name}`), asked = (name: string) => get<MoneyStatus>(pathOf(name));
   const [moneyWhy, setMoneyWhy] = createSignal<string>();
   const [moneyError, setMoneyError] = createSignal("");
   const [turningOff, setTurningOff] = createSignal(false);
@@ -105,11 +107,20 @@ export function AgentsView(props: ViewProps & { onClose: () => void }) {
   async function askMoney(): Promise<void> {
     if (reading) { again = true; return; }
     reading = true;
-    const before = changes;
+    const before = changes, name = which();
     try {
-      const now = await get<MoneyStatus>("/agents/money");
-      // What a change answered meanwhile is newer.
-      if (!gone && before === changes) { setMoney(now); setMoneyWhy(undefined); }
+      let now = await asked(name);
+      const was = money();
+      // The one he sees stays, also while nobody can read it. Only where none was
+      // there yet the next one is shown, and never under a form.
+      if (!now.exists && now.error && was?.exists) now = { ...was, error: now.error };
+      else if (!now.exists && !step()) for (const other of now.names ?? []) {
+        if (other === name) continue;
+        const it = await asked(other);
+        if (it.exists && !step()) { now = it; break; }
+      }
+      // What a change answered meanwhile is newer, and he can be at another one by now.
+      if (!gone && before === changes && name === which()) { setMoney(now); setMoneyWhy(undefined); }
     } catch (err) {
       if (!gone && !money()) setMoneyWhy(tooOld(err) ?? `kura's daemon says nothing about real money: ${errorWords(err)}`);
       else if (!gone) setMoney((m) => m && { ...m, error: `kura's daemon does not answer, so this is from before: ${errorWords(err)}` });
@@ -118,15 +129,37 @@ export function AgentsView(props: ViewProps & { onClose: () => void }) {
     if (again && !gone) { again = false; void askMoney(); }
   }
 
+  // The next one takes the place of this one as soon as it is known, and not before:
+  // until then his keys are for the one he sees.
+  let turning = false;
+  async function turn(): Promise<void> {
+    const now = money(), names = now?.names ?? [], at = names.indexOf(which());
+    if (turning || turningOff() || names.length < 2) return;
+    turning = true;
+    try {
+      for (const name of [...names.slice(at + 1), ...names.slice(0, at)]) {
+        const next = await asked(name);
+        if (gone || step() || turningOff() || which() !== now!.name) break;
+        if (next.exists) { changes++; batch(() => { setMoney(next); setMoneyError(""); }); break; }
+        say(`the wallet ${name} does not answer`);
+      }
+    } catch (err) {
+      if (!gone) say(`kura's daemon does not answer: ${errorWords(err)}`);
+    }
+    turning = false;
+  }
+
   // One change at a time. A question that is dropped closes its Touch ID.
   let changes = 0, caller: AbortController | undefined;
   async function change(body: object, words: string): Promise<Changed | undefined> {
-    const own = caller = new AbortController();
+    const own = caller = new AbortController(), name = which();
+    // A form is for the wallet it was opened with.
+    if (name !== formOf) { setError("another wallet is on the screen by now: go back and start again"); return undefined; }
     batch(() => { setError(""); setBusy(words); });
     let failed = "", done: Changed | undefined;
     try {
       // Nobody knows how long he takes, or a network.
-      const answer = await post<Changed>("/agents/money", body, { signal: own.signal, timeout: false } as RequestInit);
+      const answer = await post<Changed>(pathOf(name), body, { signal: own.signal, timeout: false } as RequestInit);
       changes++;
       if (answer.money && !gone) setMoney(answer.money);
       if (answer.ok || answer.wallets) done = answer;
@@ -152,7 +185,8 @@ export function AgentsView(props: ViewProps & { onClose: () => void }) {
   const [mine, setMine] = createSignal<Mine[]>();
   const [mineAt, setMineAt] = createSignal(0);
   const [done, setDone] = createSignal<Form>();
-  const open = (at: Step) => batch(() => { setError(""); setMoneyError(""); setStep(at); });
+  let formOf = FIRST;
+  const open = (at: Step) => batch(() => { if (!step()) formOf = which(); setError(""); setMoneyError(""); setStep(at); });
   // Where a short word is not enough, it stays on the screen until he has read it.
   const ended = (title: string, short: string, got: Changed) => {
     const long = !!(got.left?.length || got.moved?.length || got.closed?.some((c) => c.unclear));
@@ -195,13 +229,17 @@ export function AgentsView(props: ViewProps & { onClose: () => void }) {
     setMoneyError("");
     setTurningOff(true);
     try {
-      const got = await post<Changed>("/agents/money", { do: "limit", rule: "off" });
+      // With a stop, every one of them.
+      const to = (name: string) => post<Changed>(pathOf(name), { do: "limit", rule: "off" });
+      // A daemon from before there were names has only the first one.
+      const got = await (alone ? to(which()) : to(EVERY).catch((err) => { if (tooOld(err)) return to(FIRST); throw err; }));
       changes++;
       if (gone) return;
-      if (got.money) setMoney(got.money);
+      const mine = got.all?.find((it) => it.name === which()) ?? got.money;
+      if (mine) setMoney(mine);
       // To turn it off waits for no network, so not all is known yet.
-      if (got.money?.error) void askMoney();
-      if (got.ok) { if (alone) say("real money is off"); } else if (alone) setMoneyError(yours(got.error ?? "it could not be turned off"));
+      if (mine?.error) void askMoney();
+      if (got.ok) { if (alone) say((mine?.names ?? []).length > 1 ? `the wallet ${mine!.name} is off` : "real money is off"); } else if (alone) setMoneyError(yours(got.error ?? "it could not be turned off"));
     } catch (err) {
       if (!gone && alone) setMoneyError((err as { code?: string }).code === "ConnectionRefused" ? "kura's daemon is not running, so nothing is signed now. The limit is still set: x stops it for good." : `${noAnswer(err)}. x stops it for good.`);
     }
@@ -213,7 +251,7 @@ export function AgentsView(props: ViewProps & { onClose: () => void }) {
   const age = (path: () => string) => { try { return statSync(path()).mtimeMs; } catch { return 0; } };
   let seen: number[] = [];
   const look = () => {
-    const now = [age(() => PATH_AGENTS), age(() => PATH_AGENTS_LOG), age(itemPath)], first = !seen.length;
+    const now = [age(() => PATH_AGENTS), age(() => PATH_AGENTS_LOG), age(() => itemPath(purse(which())))], first = !seen.length;
     if (now[0] !== seen[0]) void readWallet();
     if (now[1] !== seen[1]) void readWork().then(() => { if (!first && work()[0]?.money) void askMoney(); });
     if (now[0] !== seen[0] || now[2] !== seen[2]) void askMoney();
@@ -289,6 +327,7 @@ export function AgentsView(props: ViewProps & { onClose: () => void }) {
     else if (key.name === "l" && m) { if (running) batch(() => { setTyped(typedFrom(m.rule)); open("kind"); }); else say("the agents are stopped, let them go on first"); }
     else if (key.name === "c" && m && closable(m)) open("close");
     else if (key.name === "t" && m) void toOut();
+    else if (key.name === "w" && m) void turn();
     // The one he looks at first: a transfer to the other one is not what he wants.
     else if (key.name === "y" && !key.shift && m?.address) copy(m.address, "the real one, ");
     else if (key.name === "y" && (key.shift || !m) && wallet()) copy(wallet()!.address, m ? "the test one, " : "");

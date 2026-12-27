@@ -222,7 +222,7 @@ describe("what a page may call", () => {
   // A new route is closed until it is named here.
   const OPEN = ["DELETE /connections", "GET /session", "POST /session/chain", "POST /requests", "POST /rpc"];
   for (const { method, pattern } of ROUTES) {
-    const path = pattern.source.slice(1, -1).replaceAll("\\/", "/").replace("[a-zA-Z0-9-]+", "some-id");
+    const path = pattern.source.slice(1, -1).replaceAll("\\/", "/").replace("[a-zA-Z0-9-]+", "some-id").replace("[^/]*", "trading");
     const open = OPEN.includes(`${method} ${path}`);
     test(`${method} ${path} is ${open ? "open" : "closed"}`, async () => {
       const answer = await call(path, method === "POST" ? {} : undefined, { page: SITE, method });

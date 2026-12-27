@@ -3,6 +3,7 @@ import { formatUnits, stringToHex } from "viem";
 import type { RealNetworks } from "../../daemon/money-status.ts";
 import { agentsWallet, createAgentsWallet, finishStop, readAgentsLog, startAgents, stopAgents } from "../../core/agents.ts";
 import { getKnownChain } from "../../core/chains.ts";
+import { nameIn } from "../../core/money/purse.ts";
 import { requireTouchId } from "../../core/keychain.ts";
 import { getClient } from "../../core/rpc.ts";
 import { withTimeout } from "../../core/promise.ts";
@@ -23,7 +24,9 @@ export interface AgentsArgs {
   limit?: string;
   for?: string;
   on?: string;
+  wallet?: string;
   anew?: true;
+  all?: true;
   json?: true;
 }
 
@@ -35,20 +38,21 @@ const USAGE = `usage: kura agents [--json]                         the wallets a
        kura agents sign --as NAME (--message TEXT | --typed FILE --chain ID)
 real money, within a limit you set:
        kura agents money [--json]                   what is in it, the limit, what agents signed for
-       kura agents money create                     make a wallet for it (Touch ID)
+       kura agents money create [NAME]              make a wallet for it, or one more with a name (Touch ID)
        kura agents limit RULE [--for 1h] [--on base] [--anew] [--json]
                                                     RULE is 25/day, 100 total, 25/day 100 total or none
                                                     Touch ID when it allows more. --anew: the total starts again
-       kura agents limit off                        off at once
+       kura agents limit off [--all]                off at once, --all: in every wallet
        kura agents close [--json]                   take back every approval that is still open
-       kura agents out [--to NAME] [--json]         send all of it to a wallet of yours (Touch ID)`;
+       kura agents out [--to NAME] [--json]         send all of it to a wallet of yours (Touch ID)
+       --wallet NAME                                with money, limit, close, out, send and sign: the one with this name`;
 
 // By command, the options that have a value, and how many words come after it.
 const KNOWS: Record<string, { values?: string[]; words?: number }> = {
   status: {}, create: {}, stop: {}, start: {}, log: { values: ["limit"] },
-  send: { values: ["as", "chain", "to", "data", "value", "gas"] },
-  sign: { values: ["as", "chain", "message", "typed"] },
-  money: { words: 1 }, limit: { values: ["for", "on"], words: 3 }, close: {}, out: { values: ["to"] },
+  send: { values: ["as", "chain", "to", "data", "value", "gas", "wallet"] },
+  sign: { values: ["as", "chain", "message", "typed", "wallet"] },
+  money: { values: ["wallet"], words: 2 }, limit: { values: ["for", "on", "wallet"], words: 3 }, close: { values: ["wallet"] }, out: { values: ["to", "wallet"] },
 };
 const SHORT: Record<string, string> = { "-n": "limit", "-c": "chain" };
 
@@ -69,13 +73,15 @@ export function parse(argv: string[]): AgentsArgs {
   }
   const [command = "status", ...words] = args._, { values = [], words: most = 0 } = KNOWS[command] ?? {};
   if (!Object.hasOwn(KNOWS, command)) throw no(`not known: ${command}`);
-  const strange = [...given.filter(([name, value]) => !(values.includes(name) || (value === true && (name === "json" || (name === "anew" && command === "limit"))))).map(([, , word]) => word), ...words.slice(most)];
-  if (command === "money" && words.length && words[0] !== "create") strange.push(words[0]!);
+  const strange = [...given.filter(([name, value]) => !(values.includes(name) || (value === true && (name === "json" || ((name === "anew" || name === "all") && command === "limit"))))).map(([, , word]) => word), ...words.slice(most)];
+  if (command === "money" && words.length && words[0] !== "create") strange.push(...words);
   if (strange.length) throw no(`not known: ${strange.join(" ")}`);
   for (const [name, value] of given) {
     if (name in args) throw no(`given twice: ${name}`);
     args[name] = value;
   }
+  if (args.wallet === "") throw no("--wallet needs a name");
+  if (command === "money" && words[0] === "create" && args.wallet !== undefined) throw no("the name of a new wallet comes right after create");
   return args;
 }
 
@@ -120,7 +126,7 @@ Switch it off at any time: ${COLOR.bold}kura agents stop${COLOR.reset}
 For real money there is a wallet of its own, with a limit: ${COLOR.bold}kura agents money${COLOR.reset}`);
 }
 
-interface Status { exists: boolean; address?: `0x${string}`; stopped: boolean; error?: string; realNetworks?: RealNetworks; networks: { id: number; name: string; kind: string }[] }
+interface Status { exists: boolean; address?: `0x${string}`; stopped: boolean; error?: string; realNetworks?: RealNetworks; wallets?: (RealNetworks & { name: string })[]; networks: { id: number; name: string; kind: string }[] }
 
 async function status(args: AgentsArgs): Promise<void> {
   const answer = (await get("/agents")) as Status, { exists, address, stopped, error, networks } = answer;
@@ -133,7 +139,8 @@ async function status(args: AgentsArgs): Promise<void> {
   if (error || !address) throw new Error(error ?? "the agents' wallet has no address");
   console.log(`${COLOR.bold}agents' wallet${COLOR.reset}  ${address}`);
   console.log(`${stopped ? `${COLOR.yellow}stopped${COLOR.reset}, it signs nothing (kura agents start)` : "agents sign with it without asking you"}`);
-  console.log(`${realLine(answer.realNetworks)}\n`);
+  const { wallets = [] } = answer;
+  console.log(`${(wallets.length ? wallets.map((it) => realLine(it, wallets.length > 1 || it.name !== "default" ? it.name : undefined)) : [realLine(answer.realNetworks)]).join("\n")}\n`);
   const width = Math.max(...networks.map((n) => n.name.length));
   const rows = await Promise.all(networks.map(async ({ id, name }) => {
     const symbol = getKnownChain(id)?.symbol ?? "ETH";
@@ -155,15 +162,16 @@ async function log(args: AgentsArgs): Promise<void> {
     const today = at.toLocaleDateString("en-CA");
     if (today !== day) console.log(`${day ? "\n" : ""}${COLOR.bold}${day = today}${COLOR.reset}`);
     const how = e.did === "refused" ? `${COLOR.yellow}refused: ${e.reason}${COLOR.reset}` : [e.usd ? `${e.did}, counted $${e.usd.toFixed(2)}` : e.did, e.reason, e.txHash].filter(Boolean).join(" ");
+    const named = e.wallet && e.wallet !== "money" ? nameIn(e.wallet) : undefined;
     const where = e.chainId && (getKnownChain(e.chainId)?.name ?? `network ${e.chainId}`);
-    console.log(`  ${at.toTimeString().slice(0, 5)}  ${e.agent.padEnd(width)}  ${e.what}  ${COLOR.dim}${[where, e.site].filter(Boolean).join(", ")}${COLOR.reset}  ${how}`);
+    console.log(`  ${at.toTimeString().slice(0, 5)}  ${e.agent.padEnd(width)}  ${e.what}  ${COLOR.dim}${[where, named && `wallet ${named}`, e.site].filter(Boolean).join(", ")}${COLOR.reset}  ${how}`);
   }
 }
 
 // For agents: one line of JSON, and exit code 1 when the answer is no.
 async function ask(args: AgentsArgs, kind: string, chainId: number, payload: Record<string, unknown>): Promise<void> {
   if (!args.as) throw new Error(`say who you are with --as NAME\n${USAGE}`);
-  const answer = (await post("/agents/requests", { kind, chainId, source: "cli:agents", agent: args.as, payload })) as { decision: string };
+  const answer = (await post("/agents/requests", { kind, chainId, source: "cli:agents", agent: args.as, payload, ...(args.wallet !== undefined && { wallet: `money:${args.wallet}` }) })) as { decision: string };
   console.log(JSON.stringify(answer));
   if (answer.decision !== "approve") process.exitCode = 1;
 }
@@ -182,7 +190,7 @@ async function send(args: AgentsArgs): Promise<void> {
 
 async function sign(args: AgentsArgs): Promise<void> {
   if (args.message === "") throw new Error("the message is empty");
-  if (args.message !== undefined && args.typed === undefined) return ask(args, "personal_sign", Number(args.chain) || 1, { params: [stringToHex(args.message)] });
+  if (args.message !== undefined && args.typed === undefined) return ask(args, "personal_sign", Number(args.chain) || (args.wallet === undefined ? 1 : 8453), { params: [stringToHex(args.message)] });
   if (args.typed === undefined || args.message !== undefined) throw new Error(USAGE);
   return ask(args, "eth_signTypedData_v4", chainOf(args), { params: [undefined, readFileSync(args.typed === "-" ? 0 : args.typed, "utf8")] });
 }

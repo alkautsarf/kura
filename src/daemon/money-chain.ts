@@ -4,6 +4,7 @@ import { moneyAccount } from "../core/money/key.ts";
 import { lasts, refresh, toAsk, type Seen } from "../core/money/ledger.ts";
 import { moneyNetwork } from "../core/money/networks.ts";
 import { reader } from "../core/money/price.ts";
+import type { MoneyWallet } from "../core/money/purse.ts";
 import type { Item, MoneyTx, Open } from "../core/money/types.ts";
 import { withTimeout } from "../core/promise.ts";
 import { handOver, NODE_CODES, sendFrom, type SignGuard } from "../core/signer.ts";
@@ -189,9 +190,10 @@ export async function filled({ to, data, value, ...own }: Wanted, seen: Look, fr
 
 // Signs exactly this and hands it over, to the other address too when the first
 // says nothing clear. `signed` hears that there is a signature now.
-export async function sendOut(tx: MoneyTx, { urls }: Look, guard: SignGuard, signed: (hash: Hex) => void): Promise<Hex> {
+export async function sendOut(tx: MoneyTx, wallet: MoneyWallet, { urls }: Look, guard: SignGuard, signed: (hash: Hex) => void): Promise<Hex> {
   const { chainId, to, data, value, gas, nonce, maxFeePerGas, maxPriorityFeePerGas } = tx, name = nameOf(chainId);
-  const account = await moneyAccount(tx.from);
+  if (tx.from !== wallet.address) throw new Refusal("unreachable", "this transaction is of another wallet");
+  const account = await moneyAccount(wallet.of, wallet.address);
   const bytes = serializeTransaction({ type: "eip1559", chainId, to: to ?? undefined, data, value, gas, nonce, maxFeePerGas, maxPriorityFeePerGas });
   const exact = { ...account, signTransaction: (async (finished: never, options: never) => {
     if (serializeTransaction(finished) !== bytes) throw new Refusal("unreachable", `the RPC of ${name} answers with another transaction`);

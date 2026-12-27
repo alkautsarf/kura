@@ -36,9 +36,6 @@ export function place(): Place {
   return { security: SECURITY, signer: SIGNERS.find((path) => existsSync(path)), folder: join(ownHome(), ".kura") };
 }
 
-// The file with the rule and the count (item.ts).
-export const itemPath = (): string => join(place().folder, "agents-money");
-
 // How long an answer of the Keychain may take, and how long until it is asked again.
 export const patience = { call: 5_000, again: 50 };
 

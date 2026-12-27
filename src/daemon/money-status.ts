@@ -8,14 +8,16 @@ import { DAY, left, lostLately, nextFree, stillUsable, takenLately, used, waitin
 import { lockHeld, OTHER_DAEMON } from "../core/money/lock.ts";
 import { moneyNetworks, moneyToken } from "../core/money/networks.ts";
 import { ankrOf, centsUp, COIN, MOST_TOKENS, priceOf, reader, same, tokenOf, worth, type Around } from "../core/money/price.ts";
+import { noWallet } from "../core/money/key.ts";
 import { place } from "../core/money/programs.ts";
+import { FIRST, purse, withName, type MoneyWallet, type Purse } from "../core/money/purse.ts";
 import type { Item, MoneyStatus, Rule } from "../core/money/types.ts";
 import { withTimeout } from "../core/promise.ts";
 import { ankrAdvanced } from "../core/providers.ts";
 import type { Address } from "../core/types.ts";
 import { unsureWords, type Look } from "./money-chain.ts";
 import { isLost, recovered } from "./money-lost.ts";
-import { aroundOf, keptAside, state, theMoney, turnedOff, type State } from "./money.ts";
+import { aroundOf, everyMoney, everyPurse, keptAside, offline, state, theMoney, turnedOff, type State } from "./money.ts";
 
 const words = (err: unknown) => errorWords(err);
 
@@ -53,18 +55,25 @@ const kindOf = ({ rule, daily, total }: Rule): RealNetworks["rule"] => (rule !==
 // only a moment for the network, and then says what is written down.
 const SOON_MS = 1_000;
 
-export async function realNetworks(): Promise<RealNetworks> {
+// Of the first one, and of each there is.
+export async function everyRealNetworks(): Promise<{ realNetworks: RealNetworks; wallets: (RealNetworks & { name: string })[] }> {
+  const [first, ...others] = await Promise.all([purse(FIRST), ...everyPurse().filter((it) => it.name !== FIRST)].map(async (of) => ({ name: of.name, ...(await realNetworks(of)) })));
+  const { name: _, silent: __, ...realNetworks_ } = first!;
+  return { realNetworks: realNetworks_, wallets: [first!, ...others].filter((it) => it.address || it.silent).map(({ silent: _, ...it }) => it) };
+}
+
+async function realNetworks(of: Purse): Promise<RealNetworks & { silent?: true }> {
   const none = { on: false, rule: "off" as const, usedUsd: 0, networks: [] };
   try {
-    const address = await withTimeout(theMoney(), SOON_MS, "the Keychain does not answer in time");
-    if (!address) return { ...none, error: nowhere() };
-    const set = await readItem(), on = typeof set === "string" ? [] : set.on;
-    const now = await withTimeout(state(address, on), SOON_MS).catch(() => state(address, on, { quick: true }));
+    const wallet = await withTimeout(theMoney(of), SOON_MS, "the Keychain does not answer in time");
+    if (!wallet) return { ...none, error: nowhere() };
+    const { address } = wallet, set = await readItem(of), on = typeof set === "string" ? [] : set.on;
+    const now = await withTimeout(state(wallet, on), SOON_MS).catch(() => state(wallet, on, { quick: true }));
     void keptAside(now);
     const { item, off, silent } = now, { day, all } = countOf(now);
     if (typeof item === "string" || off || !lockHeld()) {
       const why = typeof item === "string" || item.rule !== "off" ? off?.words : undefined;
-      return { ...none, address, usedUsd: day / 100, error: lockHeld() ? why : OTHER_DAEMON };
+      return { ...none, address, usedUsd: day / 100, error: lockHeld() ? why && withName(why, of) : OTHER_DAEMON };
     }
     const room = roomOf(now);
     return {
@@ -74,7 +83,7 @@ export async function realNetworks(): Promise<RealNetworks> {
       freeAt: iso(freeOf(now)), until: iso(item.until), networks: item.on, error: [...silent.values()][0]?.message,
     };
   } catch (err) {
-    return { ...none, error: words(err) };
+    return { ...none, error: words(err), silent: true };
   }
 }
 
@@ -97,7 +106,8 @@ async function indexed(chainId: number, address: Address): Promise<Address[] | u
 }
 export const forgetIndex = (): void => index.clear();
 
-export const moneyLog = async (): Promise<AgentsEntry[]> => (await readAgentsLog()).filter((e) => e.wallet === "money");
+// Of one wallet.
+export const moneyLog = async ({ tag }: Purse): Promise<AgentsEntry[]> => (await readAgentsLog()).filter((e) => e.wallet === tag && e.did !== "made");
 
 // Of a transaction that another one with its number took the place of, only the other one counts.
 export const lastOnes = (log: AgentsEntry[]): AgentsEntry[] => [...new Map(log.map((e, i) => [e.did === "sent" && e.nonce !== undefined ? `${e.chainId} ${e.nonce}` : `# ${i}`, e])).values()];
@@ -143,26 +153,34 @@ async function holdingsOn(around: Around, tokens: Address[], no: (err: unknown) 
 // --- GET /agents/money -----------------------------------------------------
 
 // `quick`: asks no network, and says what is written down.
-export async function moneyStatus(quick = false): Promise<MoneyStatus> {
-  const none: MoneyStatus = { exists: false, rule: { rule: "off", on: [] }, usedDay: 0, usedAll: 0, gone: 0, into: 0, holdings: [], open: [], usable: [] };
-  let address: Address | null;
-  try {
-    address = await theMoney();
-  } catch (err) {
-    return { ...none, error: words(err) };
-  }
-  if (!address) return { ...none, error: nowhere() };
-  const now = await state(address, Object.keys(moneyNetworks()).map(Number), { quick, patient: true });
+const NOTHING = { exists: false, rule: { rule: "off", on: [] } as Rule, usedDay: 0, usedAll: 0, gone: 0, into: 0, holdings: [], open: [], usable: [] };
+// For a name that none can have.
+export const noStatus = (error: string): MoneyStatus => ({ ...NOTHING, name: "", names: [], error });
+
+export async function moneyStatus(of: Purse, quick = false): Promise<MoneyStatus> {
+  // The one that is meant gets its time, also when nothing here speaks of it. The
+  // others hold it up only for a moment, and with `quick` not at all.
+  let wallet: MoneyWallet | null = null, bad: unknown;
+  const [{ wallets, silent }] = await Promise.all([everyMoney(quick ? 0 : SOON_MS), theMoney(of).then((it) => { wallet = it; }, (err) => { bad = err; })]);
+  const there = [...wallets, ...silent].map((it) => it.of), names = everyPurse().filter((it) => (it === of ? wallet || bad : there.includes(it))).map(({ name }) => name);
+  const none: MoneyStatus = { ...NOTHING, name: of.name, names };
+  if (bad) return { ...none, error: words(bad) };
+  if (!wallet) return { ...none, error: nowhere() ?? (of.name === FIRST && !names.length ? undefined : noWallet(of)) };
+  const others = await Promise.all(wallets.filter((it) => it.of !== of).map(async (it) => {
+    const { item, off } = await offline(it), { rule, daily, total, on, until }: Rule = typeof item === "string" || off ? { rule: "off", on: [] } : item;
+    return { name: it.of.name, rule: { rule, daily, total, on, until }, open: typeof item === "string" ? 0 : item.open.filter(([kind, , token]) => kind === "a" || (kind === "s" && token)).reduce((sum, it) => sum + it[5], 0) };
+  }));
+  const now = await state(wallet, Object.keys(moneyNetworks()).map(Number), { quick, patient: true });
   if (!quick) await keptAside(now);
-  return statusOf(now);
+  return { ...(await statusOf(now)), names, ...(others.length && { others }) };
 }
 
 export async function statusOf(now: State): Promise<MoneyStatus> {
-  const { address, looks, silent, off } = now, log = await moneyLog(), lost = isLost(now), turned = turnedOff();
+  const { wallet, looks, silent, off } = now, { of, address } = wallet, log = await moneyLog(of), lost = isLost(now), turned = turnedOff(of);
   // Without a count, what the log knows to be open.
   const item = lost ? await recovered(now, log, false) : (now.item as Item), problems = [...[...silent.values()].map(words), ...looks.filter((l) => l.unsure).map(unsureWords)];
   if (!lockHeld()) problems.unshift(OTHER_DAEMON);
-  const around = (seen: Look): Around => aroundOf(item, seen, address, false);
+  const around = (seen: Look): Around => aroundOf(item, seen, wallet, false);
   const known = looks.filter((l) => moneyNetworks()[l.chainId]);
   const unread = new Set<string>();
   const holdings = (await Promise.all(known.map(async (seen) => holdingsOn(around(seen), (await tokensOf(seen.chainId, address, log)).tokens, (err) => unread.add(`kura cannot see all that is in it: ${words(err)}`))))).flat();
@@ -175,8 +193,8 @@ export async function statusOf(now: State): Promise<MoneyStatus> {
   const { rule, daily, total, on, until }: Rule = typeof now.item === "string" || turned ? { rule: "off", on: [] } : now.item;
   const { day, all } = countOf(now), room = rule !== "limit" ? undefined : roomOf(now);
   return {
-    exists: true, address,
-    ...(off && (typeof now.item === "string" || rule !== "off") && { off: off.words }), ...(off?.reason === "stopped" && { stopped: true as const }), ...((lost || lostLately(item, now.now)) && { lost: true as const }),
+    name: of.name, names: [of.name], exists: true, address,
+    ...(off && (typeof now.item === "string" || rule !== "off") && { off: withName(off.words, of) }), ...(off?.reason === "stopped" && { stopped: true as const }), ...((lost || lostLately(item, now.now)) && { lost: true as const }),
     rule: { rule, daily, total, on, until }, usedDay: day, usedAll: all, left: room, freeAt: freeOf(now),
     gone: sum(today.filter((e) => !e.into), "gone") + sum(today, "fee") + takenLately(item, now.now), into: sum(today.filter((e) => e.into), "gone"),
     holdings, open, usable: stillUsable(item, now.now),

@@ -427,8 +427,9 @@ export const handleRequestsCreate: JsonHandler = async (req) => {
   const typedPromise = body.kind === "eth_signTypedData_v4"
     ? describeTypedData((body.payload.params as unknown[] | undefined)?.[1], body.chainId).catch(() => ({ allows: "unknown" as const, spender: undefined, details: undefined }))
     : Promise.resolve(undefined);
-  // Everybody who gets or may take something. To take a permission back is fine.
-  const warnedPromise = Promise.all([semanticPromise, typedPromise]).then(([semantic, typed]) => ((isWrite ? takesBack(data, weiOf(value)) : typed?.allows === "none") ? undefined
+  // Everybody who gets or may take something. To take a permission back is fine,
+  // and an approval of 0 is only that where 0 is an amount and not the number of an NFT.
+  const warnedPromise = Promise.all([semanticPromise, typedPromise]).then(([semantic, typed]) => ((isWrite ? takesBack(data, weiOf(value)) && (semantic?.kind !== "approve" || semantic.allows === "none") : typed?.allows === "none") ? undefined
     : lookalikeFinding(body.chainId, isWrite ? [to, semantic?.spender?.address, semantic?.recipient?.address, ...namedIn(data)]
       : typed ? [typed.spender, typed.details?.to as string | undefined, ...namedInTyped((body.payload.params as unknown[] | undefined)?.[1])] : []))).catch(() => undefined);
   warnedPromise.then((warned) => { if (warned) enrich(pending.id, { warned }); });

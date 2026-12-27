@@ -10,6 +10,9 @@ import { allowance, calls, CBETH, chain, down, FRIEND, gives, HOSTS, OTHER, PERM
 import { call, home, settle, startDaemon, touchId, wallets, web } from "../../testing/stand-ins.ts";
 import { patience, ruleOf } from "./agents-money.ts";
 import { parse, run } from "./agents.ts";
+import { FIRST, purse } from "../../core/money/purse.ts";
+
+const mine = purse(FIRST);
 
 const LOG = join(home, "agents.jsonl"), quiet = { ...times }, USD = 1_000_000n, ONE = 10n ** 18n;
 let made = false;
@@ -54,7 +57,7 @@ describe("a rule as it is typed", () => {
   ]) test(`"${line}" is none`, () => expect(() => rule(line)).toThrow());
 
   test("options stand only where they mean something", () => {
-    for (const line of ["money make", "money create now", "close all", "close --to main", "out main", "out --for 1h", "stop --for 1h", "send --for 1h", "status --anew", "spend", "constructor"]) expect(() => parse(line.split(" "))).toThrow("usage");
+    for (const line of ["money make", "money create now then", "money now", "money --all", "send --all", "close all", "close --to main", "out main", "out --for 1h", "stop --for 1h", "send --for 1h", "status --anew", "spend", "constructor"]) expect(() => parse(line.split(" "))).toThrow("usage");
     expect(parse(["stop", "--json"])).toMatchObject({ _: ["stop"] });
   });
 });
@@ -98,7 +101,7 @@ describe("the commands for real money", () => {
 
   test("a wallet made again for a key that was there says what that means", async () => {
     await filled();
-    for (const path of [itemPath(), LOG]) rmSync(path, { force: true });
+    for (const path of [itemPath(mine), LOG]) rmSync(path, { force: true });
     chain.count = 0;
     expect((await kura("money create")).out).toContain("The count was lost, so this day counts as used up.");
   });
@@ -220,7 +223,7 @@ describe("the commands for real money", () => {
     await kura("limit 25/day");
     await agent(PERMIT2, calls("approve", USDC, ROUTER, 5n * USD, Math.floor(Date.now() / 1000) + 3_000));
     dropLock();
-    expect(await kura("stop")).toMatchObject({ code: 0, out: expect.stringMatching(/^OK stopped: agents sign nothing any more\none approval at Permit2 over \$5\.02 can still be used until \d\d:\d\d\nkura could not find out which approvals are still open, and did not write the limit off \(another kura daemon has the agents' money\): start the daemon, then kura agents limit off and kura agents close$/) });
+    expect(await kura("stop")).toMatchObject({ code: 0, out: expect.stringMatching(/^OK stopped: agents sign nothing any more\none approval at Permit2 over \$5\.02 can still be used until \d\d:\d\d\nkura could not find out which approvals are still open, and did not write the limit off \(another kura daemon has the agents' money\): start the daemon, then kura agents limit off --all, and kura agents money says what is still open$/) });
   });
 
   test("a stop that the daemon is slow to hear says no more than is known", async () => {
@@ -257,7 +260,7 @@ describe("the commands for real money", () => {
     await filled();
     await kura("limit 25/day");
     await agent(USDC, calls("approve", ROUTER, 10n * USD));
-    rmSync(itemPath());
+    rmSync(itemPath(mine));
     const { out } = await kura("money");
     for (const line of [/^signed for +The count was lost, so this day counts as used up\.$/m, /^still open +1 approval, \$10\.00 can still leave/m]) expect(out).toMatch(line);
     expect((await kura("limit off")).out).toContain("1 approval is still open: $10.00 can still leave.");
@@ -292,4 +295,87 @@ describe("the commands for real money", () => {
     expect(out).toContain("What is left:\n");
     expect(chain.state.held.get(`${USDC} ${wallets.main.address}`.toLowerCase())).toBe(40n * USD);
   }, 20_000);
+
+  describe("with several wallets", () => {
+    const second = async (usdc = 40n) => {
+      await kura("money create trading");
+      const address = (await call("/agents/money/trading")).body.address as string;
+      chain.others.set(address.toLowerCase(), 0);
+      gives(address, { usdc: usdc * USD, coin: ONE / 200n });
+      return address;
+    };
+
+    test("one is made by its name, and every command says which one it is for", async () => {
+      const first = await filled();
+      const { out } = await kura("money create trading"), { address } = (await call("/agents/money/trading")).body;
+      expect(out).toStartWith(`OK the agents' wallet for real money, trading: ${address}\n`);
+      for (const words of ["it keeps no agent out", "Set a limit: kura agents limit 25/day --wallet trading", "Agents use it with kura agents send --wallet trading"]) expect(out).toContain(words);
+      chain.others.set(address.toLowerCase(), 0);
+      gives(address, { usdc: 40n * USD, coin: ONE / 200n });
+      await kura("limit 3/day");
+      const set = (await kura("limit 25/day --wallet trading")).out;
+      for (const words of ['Agents may sign for up to $25 in any 24 hours on Base from their wallet "trading", until you stop it.', "This comes on top of the other wallet: default, $3 a day.", "$50.00 are in it", "OK $25 a day, on Base", "kura agents limit off --wallet trading"]) expect(set).toContain(words);
+      expect((await kura("money")).out).toStartWith(`agents' real money, default  ${first}`);
+      expect((await kura("money")).out).toEndWith("real money, trading: $25 a day, on Base, $25.00 left (kura agents money --wallet trading)");
+      expect((await kura("money --wallet trading")).out).toStartWith(`agents' real money, trading  ${address}`);
+      expect((await kura("")).out).toContain("real money, default: $3 a day, on Base, $3.00 left (kura agents money)\nreal money, trading: $25 a day, on Base, $25.00 left (kura agents money --wallet trading)");
+    });
+
+    test("agents name the one they use, and it is in the log", async () => {
+      await filled();
+      await second();
+      await kura("limit 5/day --wallet trading");
+      const pay = `send --as research --chain 8453 --to ${USDC} --data ${calls("transfer", FRIEND, USD)}`;
+      expect(JSON.parse((await kura(`${pay} --wallet trading`)).out)).toMatchObject({ decision: "approve", leftUsd: 3.98 });
+      for (const [more, reason] of [["", "real_networks_off"], [" --wallet default", "real_networks_off"], [" --wallet games", "no_such_wallet"], [" --wallet Trading", "no_such_wallet"]]) {
+        const { out, code } = await kura(pay + more);
+        expect([JSON.parse(out).reason, code]).toEqual([reason, 1]);
+      }
+      expect(chain.sent).toHaveLength(1);
+      expect((await kura("log")).out).toContain("wallet trading");
+      expect((await kura("send --as research --chain 11155111 --to 0x00000000000000000000000000000000000000f1 --value 1 --wallet trading")).out).toContain("leave the wallet out for the one of test networks");
+    });
+
+    test("off is for one, or with --all for each", async () => {
+      await filled();
+      await second();
+      await kura("limit 3/day");
+      await kura("limit 5/day --wallet trading");
+      expect((await kura("limit off --wallet trading")).out).toBe("OK off: agents sign nothing with the wallet trading any more. Still on: default (kura agents limit off --all is for all)");
+      await kura("limit 5/day --wallet trading");
+      expect((await kura("limit off")).out).toBe("OK off: agents sign nothing with the wallet default any more. Still on: trading (kura agents limit off --all is for all)");
+      await kura("limit 3/day");
+      expect((await kura("limit off --all")).out).toBe("OK off: agents sign nothing with real money any more");
+      expect([(await call("/agents/money")).body.rule.rule, (await call("/agents/money/trading")).body.rule.rule]).toEqual(["off", "off"]);
+      for (const line of ["limit 5/day --all", "limit off --all --wallet trading", "money create trading --wallet x", "money --wallet="]) expect((await kura(line)).code).toBe(1);
+    });
+
+    test("a stop says of each what is open", async () => {
+      await filled();
+      await second();
+      await kura("limit 9/day --wallet trading");
+      await call("/agents/requests", { source: "cli:x", agent: "research", wallet: "money:trading", chainId: 8453, kind: "eth_sendTransaction", payload: { to: USDC, data: calls("approve", ROUTER, 5n * USD) } });
+      expect((await kura("stop")).out).toBe("OK stopped: agents sign nothing any more\ntrading: 1 approval is still open: $5.00 can still leave. Take it back: kura agents close --wallet trading");
+      expect((await kura("start")).out).toContain("kura agents limit 25/day, kura agents limit 25/day --wallet trading");
+      expect((await kura("close --wallet trading")).out).toContain("OK nothing is open any more");
+      expect((await kura("out --to main --wallet trading")).out).toContain("Agents sign nothing with the wallet trading any more");
+    });
+
+    test("a daemon from before there were names does nothing for one with a name", async () => {
+      await filled();
+      const real = globalThis.fetch, asked: string[] = [];
+      globalThis.fetch = (async (url: string, init?: RequestInit) => { asked.push(new URL(String(url)).pathname); return /\/agents\/money\/./.test(String(url)) ? Response.json({ error: "not found" }, { status: 404 }) : real(url, init); }) as typeof fetch;
+      try {
+        for (const line of ["money --wallet trading", "money create trading", "limit 25/day --wallet trading", "limit off --all", "close --wallet trading", "out --wallet trading --to main"]) expect(await kura(line)).toMatchObject({ code: 1, aside: "kura's daemon is still the old version: restart it with kura reset --hard" });
+        expect(asked).not.toContain("/agents/money");
+        // For the only one it knows all is as before.
+        const { name: _, names: __, ...before } = (await call("/agents/money")).body;
+        globalThis.fetch = (async (url: string, init?: RequestInit) => (/\/agents\/money\/./.test(String(url)) ? Response.json({ error: "not found" }, { status: 404 }) : /\/agents\/money$/.test(String(url)) && !init?.body ? Response.json(before) : real(url, init))) as typeof fetch;
+        expect((await kura("limit 25/day")).out).toStartWith("Agents may sign for up to $25 in any 24 hours on Base, until you stop it.");
+        await agent(PERMIT2, calls("approve", USDC, ROUTER, 5n * USD, Math.floor(Date.now() / 1000) + 3_000));
+        expect((await kura("stop")).out).toContain("1 approval is still open");
+        expect((await call("/agents/money")).body.rule.rule).toBe("off");
+      } finally { globalThis.fetch = real; }
+    });
+  });
 });

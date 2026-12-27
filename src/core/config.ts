@@ -3,7 +3,8 @@ import { mkdir, readFile, writeFile, rename } from "node:fs/promises";
 import { dirname } from "node:path";
 import type { KuraConfig, WalletProfile } from "./types.ts";
 import { isAgentsAddress } from "./agents.ts";
-import { isMoneyAddress } from "./money/key.ts";
+import { isMoneyAddress, ownMoneyAddresses } from "./money/key.ts";
+import { FIRST } from "./money/purse.ts";
 import { KURA_HOME, PATH_CONFIG, PATH_STATE } from "./paths.ts";
 
 export const DEFAULT_CONFIG: KuraConfig = {
@@ -200,6 +201,7 @@ export async function getWallet(name: string): Promise<WalletProfile | null> {
 export async function refuseAgents({ name, address }: Pick<WalletProfile, "name" | "address">): Promise<void> {
   if ((await isAgentsAddress(address)) || isMoneyAddress(address)) throw new Error("this is the address of the agents' wallet: see `kura agents`");
   if (/^agents(\.|$)/i.test(name) && !(await getWallet(name))) throw new Error('the name "agents" is kept for the agents\' wallet: see `kura agents`');
+  if (ownMoneyAddresses().some((it) => it.name !== FIRST && it.name === name.toLowerCase()) && !(await getWallet(name))) throw new Error(`the agents have a wallet called ${name}: take another name`);
 }
 
 export async function upsertWallet(profile: WalletProfile): Promise<void> {

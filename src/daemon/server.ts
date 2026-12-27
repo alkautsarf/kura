@@ -78,7 +78,9 @@ export const ROUTES: Route[] = [
   { method: "POST", pattern: /^\/agents\/requests$/, handler: handleAgentsRequest, authRequired: true },
   // Its real money: for kura's own command line and window.
   { method: "GET", pattern: /^\/agents\/money$/, handler: handleMoney, authRequired: true },
+  { method: "GET", pattern: /^\/agents\/money\/[^/]*$/, handler: handleMoney, authRequired: true },
   { method: "POST", pattern: /^\/agents\/money$/, handler: handleMoneyChange, authRequired: true },
+  { method: "POST", pattern: /^\/agents\/money\/[^/]*$/, handler: handleMoneyChange, authRequired: true },
   { method: "GET", pattern: /^\/balance$/, handler: handleBalance, authRequired: true },
   { method: "GET", pattern: /^\/portfolio$/, handler: handlePortfolio, authRequired: true },
   { method: "GET", pattern: /^\/portfolio\/all$/, handler: handlePortfolioAll, authRequired: true },

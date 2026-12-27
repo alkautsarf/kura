@@ -5,13 +5,13 @@ import { beside, card, cards, clip, days, Flow, mark, markSize, marks, page, pla
 import type { AgentsEntry } from "../../core/agents.ts";
 import type { MoneyStatus } from "../../core/money/types.ts";
 import { formCard, formFlow, formRows, type Form } from "./form.ts";
-import { closable, closeHint, counts, moment, moneyFlow, moneyParts, rowsOf, shortly, stack, START, titlePart, yours, type MoneyNow, type Part } from "./money.ts";
+import { closable, closeHint, counts, moment, moneyFlow, moneyParts, named, othersOpen, rowsOf, shortly, stack, START, titlePart, yours, type MoneyNow, type Part } from "./money.ts";
 import { clockOf, dayOf, dollars, siteName } from "./says.ts";
 
 export interface Work {
   ts: number; agent: string; what: string; network?: string; site?: string; did: AgentsEntry["did"]; hash?: string; why?: string;
   // Of the wallet for real money, in dollars: what counted, what left, the fee, and what got it.
-  money?: boolean; usd?: number; gone?: number; fee?: number; into?: string; until?: number; nonce?: number;
+  money?: boolean; purse?: string; usd?: number; gone?: number; fee?: number; into?: string; until?: number; nonce?: number;
 }
 export interface Coins { name: string; amount?: string; some?: boolean; silent?: boolean } // neither: still asked
 export interface AgentsState {
@@ -55,7 +55,7 @@ export function whyWords(reason: string | undefined, network?: string, money = f
 
 export const stopForm = (told: { error?: string; busy?: string }, money?: MoneyStatus): Form => ({
   title: "Stop all agents?", ...told, about: `From then on nothing is signed with their wallet${money?.exists ? "s, also not with real money" : ""}. What is sent already stays sent.`,
-  facts: [["They go on with", START], ...(money?.open.length ? [["Still open", closeHint(money)] as [string, string]] : [])],
+  facts: [["They go on with", START], ...(money?.open.length ? [["Still open", closeHint(money)] as [string, string]] : []), ...(money && othersOpen(money) ? [["In others", `${othersOpen(money)} can still leave: w, then c`] as [string, string]] : [])],
   answers: [{ k: "y", does: "Stop them", usual: false }, { k: "n", does: "Let them go on", usual: true }],
 });
 
@@ -64,7 +64,7 @@ const keysOf = (s: AgentsState, look: Look): Keys => {
   if (s.form) return [["y", "Stop them"], ["n", "Let them go on"]];
   const m = s.money?.exists ? s.money : undefined, running = !!s.wallet && !s.wallet.stopped, all: [boolean, string, string, string][] = [
     [!!s.work.length, "j k", "Move", "Move"], [running, "x", "Stop all agents", m ? "Stop all" : "Stop all agents"],
-    [!!m && running && counts(m), "f", "Real money off", "Real money off"], [!!m && running, "l", "Set the limit", "Limit"], [!!m && closable(m) > 0, "c", "Take back what is open", "Take back"], [!!m, "t", "Take everything out", "Take out"],
+    [!!m && running && counts(m), "f", "Real money off", "Real money off"], [!!m && running, "l", "Set the limit", "Limit"], [!!m && closable(m) > 0, "c", "Take back what is open", "Take back"], [!!m, "t", "Take everything out", "Take out"], [!!m && !!named(m), "w", "Next wallet", "Next"],
     [running && !!s.money && !m && !s.money.error, "m", "Wallet for real money", "Real money"],
     [!!m && !!s.wallet, "y Y", "Copy address, real or test", "Copy real, test"], [!!m && !s.wallet, "y", "Copy real address", "Copy real"], [!m && !!s.wallet, "y", "Copy address", "Copy address"],
     [!!s.work[s.on]?.hash, "o", "Open in explorer", m ? "Explorer" : "Open in explorer"], [true, "g", "Ask again", m ? "Again" : "Ask again"], [true, "esc", "Back", "Back"],
@@ -101,8 +101,8 @@ export function paintAgents(look: Look, place: Place, s: AgentsState): Canvas {
   const has = (c: Coins) => c.amount ?? (c.silent ? "no answer" : "...");
   const noCoins = s.coinsWhy ?? (s.coins ? "No test network is there." : "Asking the test networks");
   // About one entry: who, where, and what came of it.
-  const whence = (w: Work) => [w.network && `on ${w.network}`, w.site && siteName(w.site)].filter(Boolean).join(", ");
-  const result = (w: Work): string => (w.did === "refused" ? `Refused. ${whyWords(w.why, w.network, w.money)}` : w.hash ? `sent as ${w.hash}` : w.did === "connected" ? "It saw the address of their wallet." : w.did === "signed" ? "signed, nothing was sent" : w.did);
+  const whence = (w: Work) => [w.network && `on ${w.network}`, w.purse && s.money && named(s.money) && `with ${w.purse}`, w.site && siteName(w.site)].filter(Boolean).join(", ");
+  const result = (w: Work): string => (w.did === "refused" ? `Refused. ${whyWords(w.why, w.network, w.money)}` : w.hash ? `sent as ${w.hash}` : w.did === "connected" ? "It saw the address of their wallet." : w.did === "signed" ? "signed, nothing was sent" : w.did === "made" ? "You made it. It starts empty and off." : w.did);
   // Written down before it goes out, and again when a block has it.
   const young = (w: Work) => w.why === "unclear" && w.nonce !== undefined && Date.now() - w.ts < 120_000;
   const extra = (w: Work): string => [young(w) ? "On its way." : w.did !== "refused" && w.why ? whyWords(w.why, w.network) : "", moneyOf(w)].filter(Boolean).join(" ");

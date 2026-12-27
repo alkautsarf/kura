@@ -192,11 +192,11 @@ describe("agents", () => {
 describe("the agents' real money", () => {
   const NOW = Math.floor(Date.now() / 1000), SHARE = { chainId: 8453, symbol: "POOL", amount: "1", money: false };
   const on: MoneyStatus = {
-    exists: true, address: YOU, rule: { rule: "limit", daily: 2_500, on: [8453] }, usedDay: 1_610, usedAll: 1_610, left: 890, freeAt: NOW + 60, gone: 4, into: 1_000,
+    name: "default", names: ["default"], exists: true, address: YOU, rule: { rule: "limit", daily: 2_500, on: [8453] }, usedDay: 1_610, usedAll: 1_610, left: 890, freeAt: NOW + 60, gone: 4, into: 1_000,
     holdings: [{ chainId: 8453, symbol: "ETH", amount: "0.01", cents: 2_500, money: true }, { chainId: 8453, symbol: "USDC", amount: "19.98", cents: 1_998, money: true }, SHARE],
     open: [{ chainId: 8453, symbol: "USDC", amount: "2", spender: ME, cents: 200 }], usable: [], whole: true,
   };
-  const off: MoneyStatus = { exists: true, address: YOU, rule: { rule: "off", on: [] }, usedDay: 0, usedAll: 0, gone: 0, into: 0, holdings: [{ chainId: 8453, symbol: "ETH", amount: "0", cents: 0, money: true }], open: [], usable: [], whole: true };
+  const off: MoneyStatus = { name: "default", names: ["default"], exists: true, address: YOU, rule: { rule: "off", on: [] }, usedDay: 0, usedAll: 0, gone: 0, into: 0, holdings: [{ chainId: 8453, symbol: "ETH", amount: "0", cents: 0, money: true }], open: [], usable: [], whole: true };
   const many: MoneyStatus = { ...on, open: Array.from({ length: 8 }, () => on.open[0]!), holdings: [...on.holdings, ...Array.from({ length: 14 }, (_, n) => ({ ...SHARE, symbol: `POOL${n}` }))] };
   const stuck: MoneyStatus = { ...on, open: [], usable: ["one transaction over $10.02 is still on its way (number 3)"], waiting: 1 };
   const work: Work[] = [
@@ -206,8 +206,12 @@ describe("the agents' real money", () => {
   ];
   const s: AgentsState = { loaded: true, wallet: { address: ME, stopped: false }, coins: [{ name: "Sepolia", amount: "0.84 ETH", some: true }], work, on: 0, top: true, money: on };
   const typed: Typed = { kind: "daily", daily: "40", total: "", ends: "2h" }, mine = Array.from({ length: 9 }, (_, n) => ({ name: `wallet-${n}`, address: ME }));
+  // Eight wallets with the longest names there can be, and one of them on the screen.
+  const NAMES = ["default", ...Array.from({ length: 7 }, (_, n) => `${"a-very-long-name-".padEnd(19, "x")}${n}`)];
+  const eight: MoneyStatus = { ...on, name: NAMES[7]!, names: NAMES, others: NAMES.slice(0, 7).map((name) => ({ name, rule: on.rule, open: 200 })) };
+  const two: MoneyStatus = { ...on, name: "trading", names: ["default", "trading"], others: [{ name: "default", rule: { rule: "limit", daily: 300, on: [8453] }, open: 500 }] };
   const states: Partial<AgentsState>[] = [
-    {}, { top: false }, { on: 8, top: false }, { money: off }, { money: { ...off, exists: false } }, { money: undefined }, { money: undefined, moneyWhy: LONG }, { money: { ...off, exists: false, error: LONG } }, { money: many }, { work: [] },
+    {}, { top: false }, { on: 8, top: false }, { money: eight }, { money: two }, { money: { ...two, off: "the count of the agents' real money is gone: the user sets the limit again with kura agents limit --wallet trading" } }, { money: off }, { money: { ...off, exists: false } }, { money: undefined }, { money: undefined, moneyWhy: LONG }, { money: { ...off, exists: false, error: LONG } }, { money: many }, { work: [] },
     { money: { ...on, rule: { ...on.rule, total: 10_000, until: NOW + 99_999 }, usedAll: 9_999, left: 1 } }, { money: { ...on, rule: { rule: "none", on: [8453], until: NOW + 600 }, left: undefined } }, { money: { ...on, usedDay: 9_000, left: 0 } },
     { money: { ...on, off: "kura was updated: the user has to set the limit again", left: 0 } }, { money: { ...on, lost: true } }, { money: { ...on, holdings: [], whole: undefined, error: LONG } }, { money: { ...on, usable: Array(9).fill("one signature over $10.00 can still be used until 14:05") } }, { money: { ...on, open: [{ ...on.open[0]!, until: NOW + 900 }], usable: ["one transaction over $10.02 is still on its way (number 3)"] } }, { wallet: { address: ME, stopped: true }, money: off }, { wallet: null, broken: "/home/someone/.kura/agents.json cannot be read" },
     { moneyError: LONG }, { moneyBusy: "Off from now on. Writing it down." }, { error: LONG.slice(0, 110) },

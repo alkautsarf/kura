@@ -29,7 +29,7 @@ export const calls = (functionName: string, ...args: unknown[]): Hex => encodeFu
 
 interface State { coin: Map<string, bigint>; held: Map<string, bigint>; allowed: Map<string, bigint>; permits: Map<string, bigint> }
 const nobody = (): State => ({ coin: new Map(), held: new Map(), allowed: new Map(), permits: new Map() });
-interface Block { state: State; count: number; time: number }
+interface Block { state: State; count: number; others: Map<string, number>; time: number }
 interface Tx { from: string; to: string | null; data: Hex; value: bigint }
 interface Signed extends Tx { hash: Hex; nonce: number; gas: bigint; maxFeePerGas: bigint; maxPriorityFeePerGas: bigint; block?: bigint }
 type Log = { address: string; topics: string[]; data: Hex };
@@ -42,7 +42,9 @@ const BASE_FEE = 5_000_000n;
 export const chain = {
   time: 0,
   number: 1_000n,
+  // The count of the wallet, and of each other one that a test names here.
   count: 0,
+  others: new Map<string, number>(),
   state: nobody(),
   waiting: [] as Signed[],
   // Whether what it is sent goes into a block at once.
@@ -137,12 +139,14 @@ const headOf = (host: string): bigint => chain.number - (chain.lag[host] ?? 0n);
 const blockAt = (host: string, tag: unknown): Block & { number: bigint } => {
   const number = typeof tag === "string" && tag.startsWith("0x") ? BigInt(tag) : headOf(host);
   if (chain.lag[host] && number > headOf(host)) throw new Error("header not found");
-  return { number, ...(chain.past.get(number) ?? { state: chain.state, count: chain.count, time: chain.time }) };
+  return { number, ...(chain.past.get(number) ?? { state: chain.state, count: chain.count, others: chain.others, time: chain.time }) };
 };
+const countIn = ({ count, others }: Pick<Block, "count" | "others">, who: string) => others.get(low(who)) ?? count;
+const waitingOf = (who: string) => chain.waiting.filter((t) => chain.others.has(low(who)) ? low(t.from) === low(who) : !chain.others.has(low(t.from)));
 const after = (host: string, tag: unknown): State => { const s = structuredClone(blockAt(host, tag).state); if (tag === "pending" && !chain.lag[host]) for (const tx of chain.waiting) try { run(s, tx); } catch {} return s; };
 
 export function mine(): void {
-  chain.past.set(chain.number, { state: structuredClone(chain.state), count: chain.count, time: chain.time });
+  chain.past.set(chain.number, { state: structuredClone(chain.state), count: chain.count, others: new Map(chain.others), time: chain.time });
   chain.number++;
   chain.time = Math.max(chain.time, now());
   chain.first?.();
@@ -151,7 +155,7 @@ export function mine(): void {
     const before = structuredClone(chain.state);
     try { logsNow().push(...run(chain.state, tx)); } catch { chain.state = before; chain.failed.add(tx.hash); }
     add(chain.state.coin, low(tx.from), -21_000n * BASE_FEE);
-    chain.count = tx.nonce + 1;
+    if (chain.others.has(low(tx.from))) chain.others.set(low(tx.from), tx.nonce + 1); else chain.count = tx.nonce + 1;
     tx.block = chain.number;
   }
 }
@@ -178,7 +182,7 @@ function view(s: State, { to, data }: { to: string; data: Hex }): Hex {
 const blockOf = (hash: Hex) => { const block = chain.sent.find((t) => t.hash === hash)?.block ?? chain.number; return { blockNumber: toHex(block), blockHash: word(block) }; };
 const answers = (host: string): Record<string, (params: any[]) => unknown> => ({
   eth_getBlockByNumber: ([tag]) => ({ number: toHex(blockAt(host, tag).number), timestamp: toHex(blockAt(host, tag).time), baseFeePerGas: toHex(BASE_FEE), gasLimit: "0x1c9c380", transactions: [] }),
-  eth_getTransactionCount: ([, tag]) => toHex(Math.max(0, blockAt(host, tag).count - (chain.behind.has(host) ? 1 : 0)) + (tag === "pending" && !chain.lag[host] ? chain.waiting.length : 0)),
+  eth_getTransactionCount: ([who, tag]) => toHex(Math.max(0, countIn(blockAt(host, tag), who) - (chain.behind.has(host) ? 1 : 0)) + (tag === "pending" && !chain.lag[host] ? waitingOf(who).length : 0)),
   eth_maxPriorityFeePerGas: () => toHex(1_000_000),
   eth_getBalance: ([who, tag]) => toHex(after(host, tag).coin.get(low(who)) ?? 0n),
   eth_getCode: ([who]) => (contracts.has(low(who)) ? "0x60" : "0x"),
@@ -198,13 +202,13 @@ const answers = (host: string): Record<string, (params: any[]) => unknown> => ({
   eth_sendRawTransaction: async ([raw]) => {
     const tx = parseTransaction(raw as Hex), from = await recoverTransactionAddress({ serializedTransaction: raw as never }), nonce = tx.nonce ?? 0, hash = keccak256(raw as Hex);
     if (chain.sent.some((t) => t.hash === hash)) throw new Error("already known");
-    if (nonce < chain.count) throw new Error("nonce too low");
-    if (nonce > chain.count + chain.waiting.length) throw new Error("nonce too high");
+    if (nonce < countIn(chain, from)) throw new Error("nonce too low");
+    if (nonce > countIn(chain, from) + waitingOf(from).length) throw new Error("nonce too high");
     const signed = { from, to: tx.to ?? null, data: tx.data ?? "0x", value: tx.value ?? 0n, hash, nonce, gas: tx.gas!, maxFeePerGas: tx.maxFeePerGas!, maxPriorityFeePerGas: tx.maxPriorityFeePerGas ?? 0n } as Signed;
-    const other = chain.waiting.find((t) => t.nonce === nonce), more = (is: bigint, was: bigint) => is * 10n >= was * 11n && is > was;
+    const other = waitingOf(from).find((t) => t.nonce === nonce), more = (is: bigint, was: bigint) => is * 10n >= was * 11n && is > was;
     if (other && !(more(signed.maxFeePerGas, other.maxFeePerGas) && more(signed.maxPriorityFeePerGas, other.maxPriorityFeePerGas))) throw new Error("replacement transaction underpriced");
     chain.sent.push(signed);
-    chain.waiting = [...chain.waiting.filter((t) => t.nonce !== nonce), signed].sort((a, b) => a.nonce - b.nonce);
+    chain.waiting = [...chain.waiting.filter((t) => t !== other), signed].sort((a, b) => a.nonce - b.nonce);
     if (chain.mines) mine();
     return hash;
   },
@@ -222,7 +226,7 @@ const answers = (host: string): Record<string, (params: any[]) => unknown> => ({
 export function up(): void {
   ahead = 0;
   Date.now = () => clock() + ahead;
-  Object.assign(chain, { time: now(), number: 1_000n, count: 0, state: nobody(), waiting: [], mines: true, sent: [], instead: {}, asked: [], failed: new Set(), behind: new Set(), lag: {}, keeps: new Set(), past: new Map(), logs: new Map(), first: undefined });
+  Object.assign(chain, { time: now(), number: 1_000n, count: 0, others: new Map(), state: nobody(), waiting: [], mines: true, sent: [], instead: {}, asked: [], failed: new Set(), behind: new Set(), lag: {}, keeps: new Set(), past: new Map(), logs: new Map(), first: undefined });
   forgetPrices();
   money.networks({ 8453: { urls: HOSTS.map((host) => `https://${host}`) } });
   for (const host of HOSTS) {

@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-28
+
+### Added
+- Several wallets for the agents' real money, each with a name, a key, an address, a limit and a count of its own: `kura agents money create trading`, then `--wallet trading` for `money`, `limit`, `close`, `out`, `send` and `sign`. The one there was before stays as it is and is called `default`.
+- `kura agents limit off --all` turns off every one of them, as `kura agents stop` does.
+- On the agents' screen `w` shows the next wallet, and what you do there is for the one you see.
+- `GET /agents` lists them in `wallets`, `POST /agents/requests` takes `wallet: "money:NAME"`, and `/agents/money/NAME` is what `/agents/money` is for the first one.
+
+### Changed
+- `limit off`, `out` and the forms on the screen name the wallet they are for as soon as there are several, and before Touch ID kura says which other limits come on top.
+
+### Fixed
+- The warning of a lookalike address comes also for an approval of the NFT with number 0.
+
 ## [0.6.3] - 2026-12-28
 
 ### Changed
@@ -268,6 +282,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `encodeErc20Transfer(to, amount)` extracted to `core/decode-tx.ts`; CLI and TUI now share one ERC20 transfer encoder.
 - `DEFAULT_HOT_CAPABILITIES` constant + `mergeChains(hot)` helper added to `core/chains.ts` so CLI and TUI add flows can't drift on capability defaults.
 
+[0.7.0]: https://github.com/alkautsarf/kura/releases/tag/v0.7.0
 [0.6.3]: https://github.com/alkautsarf/kura/releases/tag/v0.6.3
 [0.6.2]: https://github.com/alkautsarf/kura/releases/tag/v0.6.2
 [0.6.1]: https://github.com/alkautsarf/kura/releases/tag/v0.6.1

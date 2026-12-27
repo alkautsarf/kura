@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { appendFile, readFile, rename, writeFile } from "node:fs/promises";
 import { isAddress, isHex } from "viem";
 import { generatePrivateKey, privateKeyToAccount, type PrivateKeyAccount } from "viem/accounts";
+import type { MoneyTag } from "./money/purse.ts";
 import type { Address } from "./types.ts";
 import { ensureKuraHome } from "./config.ts";
 import { parkAgentsKey, parkedAgentsKey, readAgentsKey, requireTouchId, writeAgentsKey } from "./keychain.ts";
@@ -132,13 +133,14 @@ export interface AgentsEntry {
   site?: string;
   // Not for a connect or a message: those belong to no network.
   chainId?: number;
-  did: "connected" | "signed" | "sent" | "refused";
+  // made: a wallet for real money, by the user.
+  did: "connected" | "signed" | "sent" | "refused" | "made";
   what: string;
   txHash?: string;
   reason?: string;
   // Only of the wallet for real money, amounts in dollars. For reading: nothing
   // is decided by it.
-  wallet?: "money";
+  wallet?: MoneyTag;
   // Counted.
   usd?: number;
   // What left minus what came back, and the fee as it was in the end.

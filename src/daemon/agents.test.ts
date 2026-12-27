@@ -3,7 +3,7 @@ import { existsSync, readFileSync, rmSync, writeFileSync, mkdirSync, utimesSync 
 import { join } from "node:path";
 import { encodeFunctionData, erc20Abi, parseAbi, parseTransaction, recoverMessageAddress, recoverTransactionAddress, recoverTypedDataAddress, stringToHex, type Hex } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
-import { counted, ask, audit, call, chain, grant, home, keychain, settle, simulation, SITE, startDaemon, terminal, touchId, until, wallets, web, writeState } from "../testing/stand-ins.ts";
+import { counted, ask, audit, call, chain, grant, home, keychain, NFT, settle, simulation, SITE, startDaemon, terminal, touchId, until, wallets, web, writeState } from "../testing/stand-ins.ts";
 import { forgetNumbers } from "../core/signer.ts";
 import { agentsWallet, readAgentsLog, startAgents, stopAgents } from "../core/agents.ts";
 import type { Address } from "../core/types.ts";
@@ -235,6 +235,8 @@ describe("nothing leads from one wallet to the other", () => {
     test("and not of the real one, or when a permission is taken back", async () => {
       expect((await found({ payload: { to: own, value: "0x1" } })).message).toBeUndefined();
       expect((await found({ payload: erc20("approve", fake, 0n) })).message).toBeUndefined();
+      // At a contract for NFTs, 0 is the number of one.
+      expect((await found({ payload: { ...erc20("approve", fake, 0n), to: NFT } })).message).toBe(said.toLowerCase());
     });
 
     test("before the other checks are through", async () => {

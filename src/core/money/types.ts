@@ -89,6 +89,11 @@ export class MoneyRefusal extends Error {
 
 // GET /agents/money
 export interface MoneyStatus {
+  // Which one this is, and all there are.
+  name: string;
+  names: string[];
+  // Of the others, what agents may still do with them, as it is written down. `open`: cents of approvals.
+  others?: { name: string; rule: Rule; open: number }[];
   exists: boolean;
   address?: Address;
   // Why nothing is signed, in words, when a rule is set and does not count.

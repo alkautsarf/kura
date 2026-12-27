@@ -3,7 +3,8 @@ import { agentsWallet, readAgentsLog } from "./agents.ts";
 import { readAudit } from "./audit-log.ts";
 import { networkKind } from "./chains.ts";
 import { listWallets } from "./config.ts";
-import { ownMoneyAddress } from "./money/key.ts";
+import { ownMoneyAddresses } from "./money/key.ts";
+import { FIRST, nameIn } from "./money/purse.ts";
 import type { RiskFinding } from "./types.ts";
 
 // Most places show an address as 0x1234...abcd. Two that are the same there and
@@ -51,11 +52,10 @@ export interface Known { address: string; name?: string }
 // The user's wallets and those of the agents.
 export async function ownAddresses(): Promise<Known[]> {
   const [wallets, agents] = await Promise.all([listWallets().catch(() => []), agentsWallet().catch(() => null)]);
-  const money = ownMoneyAddress();
   return [
     ...wallets.map(({ name, address }) => ({ address, name: `the wallet ${name}` })),
     ...(agents ? [{ address: agents.address, name: "the agents' test wallet" }] : []),
-    ...(money ? [{ address: money, name: "the agents' wallet for real money" }] : []),
+    ...ownMoneyAddresses().map(({ name, address }) => ({ address, name: `the agents' wallet for real money${name === FIRST ? "" : `, ${name}`}` })),
   ];
 }
 
@@ -91,5 +91,5 @@ export async function sentToBefore(chainId: number): Promise<Set<string>> {
 // The same, with those that agents paid with real money.
 export async function paidBefore(chainId: number): Promise<string[]> {
   const [sent, agents] = await Promise.all([sentToBefore(chainId), readAgentsLog().catch(() => [])]);
-  return [...sent, ...agents.flatMap((e) => (e.wallet === "money" && e.did !== "refused" && e.to) || [])];
+  return [...sent, ...agents.flatMap((e) => (nameIn(e.wallet) && e.did !== "refused" && e.to) || [])];
 }

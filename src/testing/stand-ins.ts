@@ -2,7 +2,7 @@
 // throwaway keys, and stand-ins for Touch ID, the terminal, the keychain and the
 // chain. Nothing a test does can reach the real wallet, the screen or the
 // network: a program or an address that is not listed here fails.
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { afterAll } from "bun:test";
@@ -146,7 +146,7 @@ export const money = {
   networks: (named: Record<number, unknown>): void => writeFileSync(file("networks.json"), JSON.stringify(named)),
   // As at the start: no wallet, no limit, Base at chain.test, and a second address nobody serves.
   reset(): void {
-    for (const name of ["hang.read", "hang.write", "fail.read", "fail.write", "other.write", "calls", "agents-money"]) rmSync(file(name), { force: true });
+    for (const name of ["hang.read", "hang.write", "fail.read", "fail.write", "other.write", "calls", ...readdirSync(standIns).filter((it) => it.startsWith("agents-money"))]) rmSync(file(name), { force: true });
     rmSync(entries, { recursive: true, force: true });
     mkdirSync(entries);
     money.networks({ 8453: { urls: ["https://chain.test/8453", "https://second.test"] } });

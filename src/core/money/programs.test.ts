@@ -8,11 +8,14 @@ import { readItem, writeItem } from "./item.ts";
 import { takeLock } from "./lock.ts";
 import { MONEY, moneyNetwork, moneyNetworks, moneyToken } from "./networks.ts";
 import { finger, ownKey, patience, place, SECURITY, SIGNERS } from "./programs.ts";
+import { FIRST, purse } from "./purse.ts";
+
+const mine = purse(FIRST);
 
 const A = "0x00000000000000000000000000000000000000aa";
 const everything = {
-  makeKey, moneyAddress, moneyAccount: () => moneyAccount(A),
-  readItem, writeItem: () => writeItem(newItem(A, "", 1)),
+  makeKey: () => makeKey(mine), moneyAddress: () => moneyAddress(mine), moneyAccount: () => moneyAccount(mine, A),
+  readItem: () => readItem(mine), writeItem: () => writeItem(mine, newItem(A, "", 1)),
   finger: () => finger("x"), ownKey: () => ownKey("main", "x"), takeLock: async () => takeLock(),
 };
 
@@ -37,9 +40,8 @@ describe("without the switch no program of the money wallet starts in a test", (
 describe("with the switch", () => {
   test("only what lies in its folder starts", async () => {
     const before = started.length;
-    await makeKey();
-    await writeItem(newItem(A, "", 1));
-    await readItem();
+    await writeItem(mine, newItem(await makeKey(mine), "", 1));
+    await readItem(mine);
     expect(await finger("x")).toBe(true);
     for (const path of started.slice(before)) expect(path).toStartWith(`${money.folder}/`);
     expect(place()).toEqual({ security: join(money.folder, "security"), signer: join(money.folder, "kura-signer"), folder: money.folder });

@@ -3,11 +3,11 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import { closeSync, fsyncSync, openSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { isAddress } from "viem";
 import type { Address } from "../types.ts";
-import { moneyWallet, NO_WALLET } from "./key.ts";
+import { moneyWallet, noWallet } from "./key.ts";
 import { soundRule } from "./ledger.ts";
 import { lockHeld } from "./lock.ts";
 import { moneyNetwork } from "./networks.ts";
-import { itemPath } from "./programs.ts";
+import { allPurses, FIRST, itemPath, type Purse } from "./purse.ts";
 import { MoneyRefusal, type Item, type MoneyReason } from "./types.ts";
 
 // A file, with a seal that only the key of the wallet makes: what is changed in
@@ -37,37 +37,37 @@ export function decode(value: string, seal: Buffer): Item | undefined {
   }
 }
 
-// What this kura wrote last, or read first as the one daemon that writes.
-// Another one on the disk is an older one put back, or somebody else's.
-let latest: string | undefined;
-export const forgetItem = (): void => { latest = undefined; };
-const onDisk = (): string | undefined => { try { return readFileSync(itemPath(), "utf8"); } catch (err) { if ((err as { code?: string }).code === "ENOENT") return undefined; throw err; } };
+// `latest`: another one on the disk is an older one put back, or somebody else's.
+export const forgetItem = (): void => { for (const it of allPurses()) it.latest = undefined; };
+const onDisk = (of: Purse): string | undefined => { try { return readFileSync(itemPath(of), "utf8"); } catch (err) { if ((err as { code?: string }).code === "ENOENT") return undefined; throw err; } };
 
-export async function readItem(): Promise<Item | "missing" | "unreadable"> {
-  const wallet = await moneyWallet();
+export async function readItem(of: Purse): Promise<Item | "missing" | "unreadable"> {
+  const wallet = await moneyWallet(of);
   if (!wallet) return "missing";
   let value: string | undefined;
   try {
-    value = onDisk();
+    value = onDisk(of);
   } catch {
     return "unreadable";
   }
   if (value === undefined) return "missing";
-  const item = latest === undefined || value === latest ? decode(value, wallet.seal) : undefined;
-  if (item && lockHeld()) latest = value;
+  const item = of.latest === undefined || value === of.latest ? decode(value, wallet.seal) : undefined;
+  if (item && lockHeld()) of.latest = value;
   return item ?? "unreadable";
 }
 
 // Throws when it is not on the disk afterwards, word for word: then nothing
 // may be signed. One that could not be read again is not written. `anew`: over
 // whatever lies there, which only the user's finger allows.
-export async function writeItem(item: Item, anew = false): Promise<void> {
-  const path = itemPath(), wallet = await moneyWallet();
-  if (!wallet) throw new MoneyRefusal("no_such_wallet", NO_WALLET);
+export async function writeItem(of: Purse, item: Item, anew = false): Promise<void> {
+  const path = itemPath(of), wallet = await moneyWallet(of);
+  if (!wallet) throw new MoneyRefusal("no_such_wallet", noWallet(of));
+  // A count is written only where it belongs.
+  if (item.address !== wallet.address) throw new MoneyRefusal("unreachable", "this is the count of another wallet, so nothing was signed");
   const value = encode(item, wallet.seal);
   if (!decode(value, wallet.seal)) throw new MoneyRefusal("unreadable", "this is more than kura can count");
   try {
-    if (!anew && latest !== undefined && onDisk() !== latest) throw new Error("something else changed it");
+    if (!anew && of.latest !== undefined && onDisk(of) !== of.latest) throw new Error("something else changed it");
     const tmp = `${path}.tmp`, file = openSync(tmp, "w", 0o600);
     try {
       writeFileSync(file, value);
@@ -80,7 +80,7 @@ export async function writeItem(item: Item, anew = false): Promise<void> {
   } catch (err) {
     throw new MoneyRefusal("unreachable", `the count could not be written, so nothing was signed: ${(err as Error).message}`);
   }
-  latest = value;
+  of.latest = value;
 }
 
 // --- whether the rule counts -----------------------------------------------

@@ -18,6 +18,9 @@ import { audit, call, chain as others, flagged, home, money, serves, settle, SIT
 import { times } from "./money-chain.ts";
 import { fingerWords, forgetNo } from "./money-rule.ts";
 import { forgetMoney, lookAgain } from "./money.ts";
+import { FIRST, purse } from "../core/money/purse.ts";
+
+const first = purse(FIRST);
 
 const FILE = join(home, "agents.json"), LOG = join(home, "agents.jsonl"), SEPOLIA = 11155111;
 const COIN = "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", ONE = 10n ** 18n, USD = 1_000_000n;
@@ -53,7 +56,7 @@ const permit = (usdc: number, more: object = {}) => typed(PERMIT, { owner: walle
 const payment = (usdc: number, to: string) => typed("TransferWithAuthorization(address from,address to,uint256 value,uint256 validAfter,uint256 validBefore,bytes32 nonce)", { from: wallet, to, value: String(usdc * 1e6), validAfter: "0", validBefore: String(chain.time + 600), nonce: `0x${"11".repeat(32)}` });
 const signIn = (id: number, address: string, host = "dapp.example") => stringToHex(`${host} wants you to sign in with your Ethereum account:\n${address}\n\nURI: https://${host}\nVersion: 1\nChain ID: ${id}\nNonce: 12345678\nIssued At: 2026-12-27T00:00:00Z`);
 const text = (message: Hex, chainId: number, more: object = {}) => agent({ kind: "personal_sign", chainId, payload: { params: [message] }, ...more });
-const item = async () => (await readItem()) as Item;
+const item = async () => (await readItem(first)) as Item;
 const touched = () => touchId.log().filter((l) => l.startsWith("up ")).map((l) => l.slice(3));
 const quietly = async (act: () => Promise<unknown>) => { const real = console.log; console.log = () => {}; try { await act(); } finally { console.log = real; } };
 // As another kura writes it.
@@ -162,7 +165,7 @@ describe("the wallet for real money", () => {
   test("counts its first day as used up when it is made again and both files are gone", async () => {
     await set();
     await signs(permit(19));
-    for (const path of [itemPath(), LOG]) rmSync(path);
+    for (const path of [itemPath(first), LOG]) rmSync(path);
     expect(await change({ do: "create" })).toMatchObject({ ok: true, money: { lost: true } });
     expect(await set()).toMatchObject({ ok: true, money: { left: 0, lost: true } });
     expect((await pay(19)).reason).toBe("limit");
@@ -174,7 +177,7 @@ describe("the wallet for real money", () => {
   ] as [string, () => Promise<void>][]) test(`that ${what} is not made again when its count is gone`, async () => {
     await set();
     await act();
-    rmSync(itemPath());
+    rmSync(itemPath(first));
     const before = touched().length;
     expect(await change({ do: "create" })).toMatchObject({ ok: false, reason: "bad_request", error: expect.stringContaining("already there") });
     expect(touched()).toHaveLength(before);
@@ -277,7 +280,7 @@ describe("a rule", () => {
     later(700);
     expect(await pay(1)).toMatchObject({ reason: "real_networks_off", error: "the time the user gave is over" });
     const now = await item();
-    await writeItem({ ...now, until: Math.floor(Date.now() / 1000) - 1 });
+    await writeItem(first, { ...now, until: Math.floor(Date.now() / 1000) - 1 });
     expect((await pay(1)).error).toBe("the time the user gave is over");
     expect(await real()).toMatchObject({ on: false, rule: "off", networks: [], error: "the time the user gave is over" });
   });
@@ -303,7 +306,7 @@ describe("a rule", () => {
   test("of another version does not count, and what went stays", async () => {
     await set();
     await pay(5);
-    await writeItem({ ...(await item()), by: "0.0.1" });
+    await writeItem(first, { ...(await item()), by: "0.0.1" });
     expect(await pay(1)).toMatchObject({ reason: "real_networks_off", error: "kura was updated: the user has to set the limit again" });
     expect(await status()).toMatchObject({ off: "kura was updated: the user has to set the limit again", usedDay: 500 + FEE });
     const before = touched().length;
@@ -354,7 +357,7 @@ describe("a rule", () => {
 
   test("a caller that leaves takes the question back", async () => {
     const path = join(money.folder, "kura-signer"), script = readFileSync(path, "utf8");
-    writeFileSync(path, `#!/bin/sh\necho "up $3" >> '${join(home, "touch.log")}'\ntrap 'echo closed >> "${join(home, "touch.log")}"; exit 143' TERM\nwhile :; do sleep 0.01; done\n`);
+    writeFileSync(path, `#!/bin/sh\ntrap 'echo closed >> "${join(home, "touch.log")}"; exit 143' TERM\necho "up $3" >> '${join(home, "touch.log")}'\nwhile :; do sleep 0.01; done\n`);
     try {
       const caller = new AbortController(), before = touched().length;
       const answer = change({ do: "limit", rule: "none", on: [8453] }, { signal: caller.signal }).catch(() => "gone");
@@ -489,7 +492,7 @@ describe("the count", () => {
 
 describe("the file with the count", () => {
   const lose = async (how: (value: string) => string | null) => {
-    const path = itemPath(), now = how(readFileSync(path, "utf8"));
+    const path = itemPath(first), now = how(readFileSync(path, "utf8"));
     if (now === null) rmSync(path); else writeFileSync(path, now);
   };
   for (const [what, how, words] of [
@@ -517,9 +520,9 @@ describe("the file with the count", () => {
 
   test("an older one is noticed while the daemon runs, and by the network after it", async () => {
     await set();
-    const old = readFileSync(itemPath(), "utf8");
+    const old = readFileSync(itemPath(first), "utf8");
     await pay(5);
-    writeFileSync(itemPath(), old);
+    writeFileSync(itemPath(first), old);
     expect((await pay(1)).error).toContain("cannot be read");
     // Another daemon, which did not write it.
     forgetItem();
@@ -532,7 +535,7 @@ describe("the file with the count", () => {
 
   test("that cannot be written signs nothing", async () => {
     await set();
-    const folder = `${itemPath()}.tmp`;
+    const folder = `${itemPath(first)}.tmp`;
     const { mkdirSync, rmdirSync } = await import("node:fs");
     mkdirSync(folder);
     try {
@@ -943,7 +946,7 @@ describe("money that nobody has a price for right now", () => {
   test("makes no new limit after the count was lost, and is taken back all the same", async () => {
     await set();
     await send(WETH, calls("approve", ROUTER, ONE / 200n));
-    rmSync(itemPath());
+    rmSync(itemPath(first));
     silent();
     expect(await set()).toMatchObject({ ok: false, reason: "no_price" });
     expect((await status()).off).toContain("is gone");
@@ -956,7 +959,7 @@ describe("money that was open when the count was lost, and nobody said a price",
   test("has one before any rule counts, so a lower one needs none", async () => {
     await set();
     await send(WETH, calls("approve", ROUTER, ONE / 200n));
-    rmSync(itemPath());
+    rmSync(itemPath(first));
     // Without a fee it stays open.
     chain.state.coin.set(wallet.toLowerCase(), 1n);
     const said = web.hosts["api.coingecko.com"]!, view = HOSTS.map((host) => web.hosts[host]!), none = { do: "limit", rule: "none", on: [8453] };
@@ -980,11 +983,11 @@ describe("a count that was lost", () => {
     await set();
     await approve(USDC, 10);
     await stopAgents();
-    rmSync(itemPath());
+    rmSync(itemPath(first));
     for (const now of [await status(), (await change({ do: "limit", rule: "off" })).money]) expect(now).toMatchObject({ lost: true, stopped: true, open: [{ symbol: "USDC", cents: 1_000 }] });
     touchId.refuse(true);
     expect(await change({ do: "close" })).toMatchObject({ ok: false, error: "the user said no" });
-    expect([existsSync(itemPath()), allowance(USDC, wallet, ROUTER)]).toEqual([false, 10n * USD]);
+    expect([existsSync(itemPath(first)), allowance(USDC, wallet, ROUTER)]).toEqual([false, 10n * USD]);
     touchId.refuse(false);
     forgetNo();
     expect(await change({ do: "close" })).toMatchObject({ ok: true, closed: [{ symbol: "USDC" }], left: [], money: { rule: { rule: "off" }, open: [], lost: true, stopped: true } });
@@ -1005,7 +1008,7 @@ describe("a count that was lost", () => {
     await set();
     chain.mines = false;
     await approve(USDC, 10);
-    rmSync(itemPath());
+    rmSync(itemPath(first));
     chain.instead.eth_sendRawTransaction = () => { throw new Error("replacement transaction underpriced"); };
     expect(await set()).toMatchObject({ ok: true, left: [expect.stringContaining("number 0 stays open"), expect.stringContaining("(number 0)")], money: { open: [{ symbol: "USDC", amount: "10" }], waiting: 1 } });
     delete chain.instead.eth_sendRawTransaction;
@@ -1022,7 +1025,7 @@ describe("a count that was lost", () => {
     await set();
     await approve(USDC, 10);
     chain.lag[HOSTS[1]!] = 1n;
-    rmSync(itemPath());
+    rmSync(itemPath(first));
     expect(await status()).toMatchObject({ open: [{ symbol: "USDC", amount: "10" }] });
     // Without a coin for the fee it cannot be taken back.
     const coin = chain.state.coin.get(wallet.toLowerCase())!;
@@ -1041,7 +1044,7 @@ describe("a count that was lost", () => {
     await signs(permit(3));
     permitted(USDC, wallet, ROUTER, 3n * USD);
     mine();
-    rmSync(itemPath());
+    rmSync(itemPath(first));
     // The permit was handed in, and is not counted a second time.
     expect(await status()).toMatchObject({ open: [{ amount: "3", cents: 300 }], usable: [] });
   });
@@ -1086,7 +1089,7 @@ describe("a token that does not say what it allows", () => {
     await send(SHARE, calls("approve", OTHER, ONE));
     await approve(USDC, 15);
     mute();
-    rmSync(itemPath());
+    rmSync(itemPath(first));
     expect(await set()).toMatchObject({ ok: true, closed: [{ symbol: "USDC" }], left: [forgotten], money: { open: [] } });
     expect(allowance(USDC, wallet, ROUTER)).toBe(0n);
   });
@@ -1122,7 +1125,7 @@ describe("one address that is behind", () => {
     await signs(permit(19));
     permitted(USDC, wallet, ROUTER, 19n * USD);
     // The block before it was handed in.
-    chain.past.set(chain.number, { state: { ...structuredClone(chain.state), allowed: new Map(), permits: new Map() }, count: 0, time: chain.time });
+    chain.past.set(chain.number, { state: { ...structuredClone(chain.state), allowed: new Map(), permits: new Map() }, count: 0, others: new Map(), time: chain.time });
     chain.number++;
     expect((await status()).open).toMatchObject([{ cents: 1_900 }]);
     chain.lag[HOSTS[1]!] = 1n;
@@ -1257,7 +1260,7 @@ describe("a network that is silent", () => {
 
   test("does not turn a limit on again that he turned off, when that cannot be written", async () => {
     await set();
-    const { mkdirSync, rmdirSync } = await import("node:fs"), folder = `${itemPath()}.tmp`;
+    const { mkdirSync, rmdirSync } = await import("node:fs"), folder = `${itemPath(first)}.tmp`;
     mkdirSync(folder);
     try { expect(await change({ do: "limit", rule: "off" })).toMatchObject({ ok: false, error: expect.stringContaining("could not be written") }); } finally { rmdirSync(folder); }
     expect(await pay(1)).toMatchObject({ reason: "real_networks_off", error: "the user turned real networks off for agents" });
@@ -1271,7 +1274,7 @@ describe("what the count cannot forget", () => {
   test("a permit that is not handed in yet when the count is lost", async () => {
     await set();
     await signs(permit(12));
-    rmSync(itemPath());
+    rmSync(itemPath(first));
     const again = await set();
     expect(again).toMatchObject({ ok: true, closed: [], left: [expect.stringContaining("one signature over $12.00 can still be used until")] });
     permitted(USDC, wallet, ROUTER, 12n * USD);
@@ -1283,13 +1286,13 @@ describe("what the count cannot forget", () => {
   test("a signature that can still be used when the count is lost, also for a new total", async () => {
     await set({ daily: undefined, total: 2_000 });
     await signs(payment(7, FRIEND));
-    const old = readFileSync(itemPath(), "utf8");
+    const old = readFileSync(itemPath(first), "utf8");
     await signs(payment(5, FRIEND));
     const end = (typed: string) => expect.stringMatching(new RegExp(`^${typed} over \\$12\\.00 can still be used until`));
-    for (const lose of [() => rmSync(itemPath()), async () => {
+    for (const lose of [() => rmSync(itemPath(first)), async () => {
       // An older one, which knows only the first of them.
       await pay(0.5);
-      writeFileSync(itemPath(), old);
+      writeFileSync(itemPath(first), old);
       forgetItem();
       forgetKey();
     }]) {
@@ -1305,7 +1308,7 @@ describe("what the count cannot forget", () => {
     await set({ daily: undefined, total: 2_000 });
     chain.instead.eth_sendRawTransaction = () => { throw new Error("transaction underpriced"); };
     await pay(12);
-    const again = async () => { rmSync(itemPath()); return set({ daily: undefined, total: 2_000 }); };
+    const again = async () => { rmSync(itemPath(first)); return set({ daily: undefined, total: 2_000 }); };
     // As long as its number is free it holds what it was signed for.
     expect(await again()).toMatchObject({ ok: true, closed: [], left: [expect.stringContaining("number 0 stays open"), expect.stringContaining("is still on its way (number 0)")], money: { waiting: 1 } });
     expect((await pay(9)).reason).toBe("limit");
@@ -1318,7 +1321,7 @@ describe("what the count cannot forget", () => {
     await set();
     chain.mines = false;
     await pay(5);
-    rmSync(itemPath());
+    rmSync(itemPath(first));
     const coin = chain.state.coin.get(wallet.toLowerCase())!;
     chain.state.coin.set(wallet.toLowerCase(), 1n);
     expect(await set()).toMatchObject({ ok: true, money: { waiting: 1 } });
@@ -1333,18 +1336,18 @@ describe("what the count cannot forget", () => {
   for (const [what, between] of [
     ["what is open does not fit into the first new limit", async () => {
       await approve(USDC, 6);
-      writeFileSync(itemPath(), `${readFileSync(itemPath(), "utf8")}x`);
+      writeFileSync(itemPath(first), `${readFileSync(itemPath(first), "utf8")}x`);
       chain.state.coin.set(wallet.toLowerCase(), 1n);
       expect(await set({ daily: 500 })).toMatchObject({ ok: false, reason: "limit" });
       gives(wallet, { coin: ONE / 50n });
     }],
     ["everything was taken out and something put in again", async () => {
-      rmSync(itemPath());
+      rmSync(itemPath(first));
       expect(await change({ do: "out", to: "main" })).toMatchObject({ ok: true });
       gives(wallet, { usdc: 100n * USD, coin: ONE / 50n });
     }],
     ["the first new one is only a total", async () => {
-      rmSync(itemPath());
+      rmSync(itemPath(first));
       expect(await set({ daily: undefined, total: 5_000 })).toMatchObject({ ok: true, money: { left: 5_000 } });
       expect(touched().at(-1)).toBe("let agents spend up to $50 in all on Base (what went before is not known any more)");
     }],
@@ -1382,10 +1385,10 @@ describe("what the count cannot forget", () => {
     chain.instead.eth_simulateV1 = async () => { asked = true; await wait.promise; return [{ calls: [{ status: "0x1", returnData: "0x", logs: [] }] }]; };
     const answer = pay(1);
     await until(() => asked, "the trial");
-    writeFileSync(itemPath(), other);
+    writeFileSync(itemPath(first), other);
     wait.resolve();
     expect(await answer).toMatchObject({ reason: "unreachable", error: expect.stringContaining("something else changed it") });
-    expect([readFileSync(itemPath(), "utf8"), chain.sent.length]).toEqual([other, 0]);
+    expect([readFileSync(itemPath(first), "utf8"), chain.sent.length]).toEqual([other, 0]);
   });
 });
 

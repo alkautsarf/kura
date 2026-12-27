@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { readItem } from "../../core/money/item.ts";
+import { purse } from "../../core/money/purse.ts";
 import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { testRender } from "@opentui/solid";
@@ -394,7 +396,7 @@ describe("the agents' real money", () => {
   // Touch ID that waits for `let go`.
   const waits = async (act: () => Promise<void>) => {
     const path = join(money.folder, "kura-signer"), script = readFileSync(path, "utf8"), log = join(home, "touch.log");
-    writeFileSync(path, `#!/bin/sh\necho "up $3" >> '${log}'\ntrap 'echo closed >> "${log}"; exit 143' TERM\nwhile :; do sleep 0.01; done\n`);
+    writeFileSync(path, `#!/bin/sh\ntrap 'echo closed >> "${log}"; exit 143' TERM\necho "up $3" >> '${log}'\nwhile :; do sleep 0.01; done\n`);
     try { await act(); } finally { writeFileSync(path, script); }
   };
   beforeEach(async () => {
@@ -564,7 +566,8 @@ describe("the agents' real money", () => {
       await before();
       await s.type("g");
       await s.type("t");
-      await s.says("Take everything out", "100 USDC", "Send it");
+      // The wallets come a moment later, and before that enter does nothing.
+      await s.says("Take everything out", "100 USDC", "Send it", "second");
       touchId.hold();
       base.chain.instead.eth_sendRawTransaction = async () => { await wait.promise; throw new Error("transaction underpriced"); };
       await s.enter();
@@ -597,6 +600,76 @@ describe("the agents' real money", () => {
     globalThis.fetch = (async (url: string, init?: RequestInit) => (String(url).endsWith("/agents/money") ? Response.json({ error: "not found" }, { status: 404 }) : real(url, init))) as typeof fetch;
     try { await (await view()).says("still the old version: restart it", "with kura reset --hard"); } finally { globalThis.fetch = real; }
   });
+
+  test("several wallets: w shows the next, and what he does is for the one he sees", async () => {
+    const address = await ready();
+    const other = (await call("/agents/money/trading", { do: "create" })).body.money.address as string;
+    base.chain.others.set(other.toLowerCase(), 0);
+    base.gives(other, { usdc: 7_000_000n, coin: 10n ** 16n });
+    await limit(2_000);
+    const s = await view();
+    await s.says("The agents' real money, default", address.slice(0, 20), "$20 a day on Base", "trading: w shows the next", "Next");
+    await s.type("w");
+    await s.says("The agents' real money, trading", other.slice(0, 20), "It signs nothing until", "default: w shows the next");
+    expect(await s.text()).not.toContain(address.slice(0, 20));
+    await s.type("l");
+    await s.enter();
+    await s.says("So much a day, for the wallet trading");
+    await s.type("5");
+    await s.enter();
+    await s.says("the limit is set", "$5 a day on Base");
+    expect(asks().at(-1)).toBe('let agents spend up to $5 in any 24 hours on Base from their wallet "trading"');
+    expect([(await status()).rule.daily, (await call("/agents/money/trading")).body.rule.daily]).toEqual([2_000, 500]);
+    await s.type("t");
+    await s.says("Take everything out of trading", "7 USDC", "second");
+    await s.esc();
+    await s.type("f");
+    await s.says("the wallet trading is off");
+    expect((await status()).rule.rule).toBe("limit");
+    await s.type("w");
+    await s.says("The agents' real money, default", "$20 a day on Base");
+    // A stop is for all.
+    await call("/agents/money/trading", { do: "limit", rule: "limit", daily: 100, on: [8453] });
+    await s.type("x");
+    await s.type("y");
+    await s.says("the agents are stopped");
+    await until(async () => (await call("/agents/money/trading")).body.rule.rule === "off", "the other one is off too");
+  }, 20_000);
+
+  test("under a form no other wallet takes the place of the one he sees, and one that is silent stops no key", async () => {
+    await ready();
+    for (const name of ["games", "trading"]) await call(`/agents/money/${name}`, { do: "create" });
+    for (const name of ["", "/trading"]) await call(`/agents/money${name}`, { do: "limit", rule: "limit", daily: 2_000, on: [8453] });
+    const real = globalThis.fetch, silent = new Set(["/agents/money/games"]);
+    let noes = 0;
+    globalThis.fetch = (async (url: string, init?: RequestInit) => {
+      const { pathname } = new URL(String(url));
+      if (silent.has(pathname) && !init?.body) noes++;
+      return silent.has(pathname) && !init?.body ? Response.json({ name: pathname.split("/")[3], names: ["default", "games", "trading"], exists: false, error: "the Keychain does not answer: try again", rule: { rule: "off", on: [] }, usedDay: 0, usedAll: 0, gone: 0, into: 0, holdings: [], open: [], usable: [] }) : real(url, init);
+    }) as typeof fetch;
+    try {
+      const s = await view();
+      await s.says("real money, default");
+      await s.type("w");
+      await s.says("real money, trading");
+      await s.type("l");
+      await s.enter();
+      await s.says("for the wallet trading", "On top of", "default, $20 a day on Base");
+      silent.add("/agents/money/trading");
+      // Something new in the log makes it ask again.
+      const before = noes;
+      await pay(1);
+      await until(() => noes > before, "it asked again");
+      await s.says("for the wallet trading", "real money, trading");
+      s.t.mockInput.pressBackspace(); s.t.mockInput.pressBackspace();
+      await s.type("5");
+      await s.says("sign for $5 a day");
+      await s.enter();
+      const daily = async (name: string) => ((await readItem(purse(name))) as { daily?: number }).daily;
+      await until(async () => (await daily("trading")) === 500 || (await daily("default")) === 500, "it is set");
+      expect((await status()).rule.daily).toBe(2_000);
+    } finally { globalThis.fetch = real; }
+  }, 20_000);
 
   test("in the plain column its state comes first, and j goes on to what they did", async () => {
     await ready();

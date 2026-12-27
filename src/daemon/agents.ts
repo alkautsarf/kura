@@ -13,8 +13,10 @@ import { freeNumber, howItSaid, isKnown, sendFrom, signText, type SignGuard } fr
 import { quoted } from "../core/token-meta.ts";
 import { json, knownChain, namedAddress, problemWith, sourceToOrigin, validOrigin, type IncomingRequest, type JsonHandler } from "./handlers.ts";
 import type { Wanted } from "./money-chain.ts";
-import { realNetworks } from "./money-status.ts";
-import { moneyAnswers, moneyRequest, noticeStop, theMoney, type MoneyAnswer, type MoneyLog } from "./money.ts";
+import { noWallet } from "../core/money/key.ts";
+import { FIRST, nameIn, purse, withName } from "../core/money/purse.ts";
+import { everyRealNetworks } from "./money-status.ts";
+import { moneyAnswers, moneyRequest, everyMoney, namedMoney, noticeStop, theMoney, type MoneyAnswer, type MoneyLog } from "./money.ts";
 import { Refusal, refusalFor } from "./refusal.ts";
 
 // The agents' wallet: it signs without the user, on test networks and local
@@ -28,7 +30,7 @@ export const handleAgents: JsonHandler = async () => {
     const kind = networkKind(id);
     return kind === "real" ? [] : [{ id, name, kind }];
   });
-  const status = { realNetworks: await realNetworks(), networks };
+  const status = { ...(await everyRealNetworks()), networks };
   try {
     const wallet = await agentsWallet();
     return json(wallet ? { exists: true, address: wallet.address, stopped: wallet.stopped, ...status } : { exists: false, stopped: false, ...status });
@@ -57,7 +59,7 @@ export const handleAgentsRequest: JsonHandler = async (req) => {
   try {
     if (!body || typeof body !== "object" || Array.isArray(body)) throw new Refusal("bad_request", "the request is not a JSON object");
     if (!agent) throw new Refusal("bad_agent", "say who asks in `agent`: 1 to 40 letters, digits, spaces or . _ - : / @ #");
-    if ("wallet" in body && body.wallet !== "agents") throw new Refusal("no_such_wallet", "here is only the wallet \"agents\"");
+    if (body.wallet !== undefined && body.wallet !== "agents" && nameIn(body.wallet) === undefined) throw new Refusal("no_such_wallet", 'here are only the wallets "agents" and "money:NAME"');
     const { answer, did } = await act(body, about, req.signal);
     await log({ did, txHash: answer.txHash, reason: answer.reason });
     return json({ decision: "approve", ...answer });
@@ -67,7 +69,8 @@ export const handleAgentsRequest: JsonHandler = async (req) => {
     if (err !== thrown) console.error("[daemon] agents' request failed:", thrown);
     // Nobody refused anything when the caller simply left.
     if (!req.signal.aborted) await log({ did: "refused", reason: err.reason });
-    return json({ decision: "reject", reason: err.reason, error: err.message, ...err.more });
+    const name = nameIn(about.wallet);
+    return json({ decision: "reject", reason: err.reason, error: name === undefined ? err.message : withName(err.message, { name }), ...err.more });
   }
 };
 
@@ -75,7 +78,7 @@ export const handleAgentsRequest: JsonHandler = async (req) => {
 const siteOf = (body: Partial<IncomingRequest> | null): string | undefined =>
   validOrigin(typeof body?.origin === "string" ? body.origin : sourceToOrigin(String(body?.source ?? ""))) ?? undefined;
 
-async function act(body: IncomingRequest, about: About, signal: AbortSignal): Promise<Done> {
+async function act(body: IncomingRequest & { wallet?: unknown }, about: About, signal: AbortSignal): Promise<Done> {
   const wallet = await theWallet();
   if (!["connect", "personal_sign", "eth_signTypedData_v4", "eth_sendTransaction"].includes(body.kind)) {
     throw new Refusal("not_supported", `the agents' wallet does not know ${quoted(shortName(String(body.kind)))}`);
@@ -85,7 +88,9 @@ async function act(body: IncomingRequest, about: About, signal: AbortSignal): Pr
   if (problem) throw new Refusal(problem.startsWith("typed data") ? "unreadable" : "bad_request", problem);
   if (!Number.isSafeInteger(body.chainId) || body.chainId <= 0) throw new Refusal("bad_request", "chainId is not the number of a network");
   const named = namedAddress(body);
-  const real = networkKind(body.chainId) === "real" ? await moneyAnswers(body) : undefined;
+  // Whoever names one is answered by that one or by nobody.
+  const name = nameIn(body.wallet);
+  const real = name !== undefined ? await namedMoney(name, body.chainId) : networkKind(body.chainId) === "real" ? await moneyAnswers(body) : undefined;
   if (real) {
     const params = body.payload.params as unknown[] | undefined;
     return moneyRequest({
@@ -138,7 +143,8 @@ const account = (wallet: AgentsWallet) => agentsAccount(wallet).catch((err: Erro
 // How the user allows a real network, where he can.
 async function byTheUser(id: number | undefined): Promise<string> {
   if (!moneyNetwork(id ?? 0)) return "";
-  const made = await theMoney().catch(() => true);
+  const made = await theMoney(purse(FIRST)).catch(() => true), { wallets } = await everyMoney(1_000);
+  if (!made && wallets.length) return `. ${noWallet(purse(FIRST)).replace(/^t/, "T")}`;
   return `. The user can allow it within a limit: ${made ? "" : "`kura agents money create`, then "}\`kura agents limit\``;
 }
 

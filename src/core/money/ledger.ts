@@ -1,6 +1,7 @@
 import pkg from "../../../package.json" with { type: "json" };
 import type { AgentsEntry } from "../agents.ts";
 import type { Address } from "../types.ts";
+import { nameIn } from "./purse.ts";
 import { MoneyRefusal, type Cost, type Item, type Open, type Rule } from "./types.ts";
 
 // used = what went + what is signed and can still happen. Nothing here changes
@@ -180,7 +181,7 @@ export function stillUsable(item: Item, now: number): string[] {
 }
 // The same from the log, for when nobody can read the count.
 export const usableByLog = (log: AgentsEntry[], now: number): string[] =>
-  log.filter((e) => e.wallet === "money" && e.usd && e.until && e.until >= now).map((e) => `one ${e.did === "signed" ? "signature" : "approval at Permit2"} over ${dollars(Math.round(e.usd! * 100))} can still be used until ${clock(e.until!)}`);
+  log.filter((e) => nameIn(e.wallet) && e.usd && e.until && e.until >= now).map((e) => `one ${e.did === "signed" ? "signature" : "approval at Permit2"} over ${dollars(Math.round(e.usd! * 100))} can still be used until ${clock(e.until!)}`);
 
 // The words for what does not fit; undefined when it does. `cents` is all of
 // it, `allows` how many allowances it would open.
