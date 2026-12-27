@@ -15,6 +15,8 @@ export interface PendingDetail {
   request: PendingRequest;
   simulation?: SimulationResult;
   risk?: RiskResult;
+  // Told before the rest of the checks, and whatever becomes of them.
+  warned?: RiskFinding;
   semantic?: SemanticTx;
   enriched?: boolean;
 }
@@ -197,6 +199,7 @@ export function questionOf(d: PendingDetail, { fees = null, held = {}, typed, ga
   try { value = BigInt((payload.value || 0) as string); } catch { /* said as a finding */ }
 
   const findings: Question["findings"] = [...(d.risk?.findings ?? [])];
+  if (d.warned && !findings.some((f) => f.message === d.warned!.message)) findings.push(d.warned);
   if (isTx) {
     const along = value === undefined || BESIDE.has(s?.kind ?? "") ? sentAlong(s, payload.value, coin) : undefined;
     if (along) findings.push({ level: "review", message: along });
@@ -229,7 +232,7 @@ export function questionOf(d: PendingDetail, { fees = null, held = {}, typed, ga
   const site = source.replace(/^(shim|tui|cli|mcp):/, "").replace(/^https:\/\//, "");
   const host = String(payload.origin ?? site).replace(/^https:\/\//, "").replace(/\/$/, "");
   const q: Question = {
-    level: d.risk?.level ?? "review", checking, ready: !checking,
+    level: d.warned?.level ?? d.risk?.level ?? "review", checking, ready: !checking,
     agent: request.agent, ...(own && !request.agent ? { here: own } : { site }), wallet: request.wallet,
     asked: "", network: networkWords(chainId), numbered: networkWords(chainId, true), ...(chain ? { chain: chain.id } : {}), cost, findings, yes: "Approve", done: "Approved. This window closes.",
     raw: text ? { facts, ...text } : isTx ? { facts, label: `Data, ${data.length} characters`, text: data } : { facts, label: "Everything it holds", text: json() },

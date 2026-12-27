@@ -1,5 +1,6 @@
 import type { ActivityItem, Address, Hex } from "./types.ts";
 import { getKnownChain } from "./chains.ts";
+import { ownAddresses } from "./lookalike.ts";
 import { findHistory, type FoundTx } from "./history-sources.ts";
 import { getTokenMeta, getContractLabel } from "./token-meta.ts";
 import { describeTx } from "./decode-tx.ts";
@@ -95,12 +96,14 @@ export async function fetchActivity(q: { chainId: number; address: Address; limi
   // their semantic baseline; we just upgrade the description with real diffs.
   const grouped = await groupAndEnrich(q.chainId, sliced, me);
   // Address-poisoning pass: an attacker grinds a vanity address whose first
-  // and/or last 6 hex chars match a recent recipient of OURS, then sends a
+  // and/or last 6 hex chars match a recent recipient of OURS, or one of our wallets, then sends a
   // tiny inbound (1 wei native or 0 USDC) so the spoofed address pollutes
   // history. Next time the user copy-pastes from history they pick the wrong
   // address. Mark these as dust so the home view hides them.
-  return { items: markPoisonAttempts(grouped).slice(0, limit), note };
+  return { items: markPoisonAttempts(grouped, (await ownAddresses()).map((it) => it.address.toLowerCase()), new Set(found.txs.filter((tx) => tx.from.toLowerCase() === me).map((tx) => tx.hash.toLowerCase()))).slice(0, limit), note };
 }
+
+const isNothing = (it: ActivityItem): boolean => it.kind === "erc20" && /^0*$|^0x0*$/.test(it.value);
 
 function isSmallInbound(it: ActivityItem): boolean {
   try {
@@ -136,27 +139,29 @@ function similarToAny(addr: string, refs: Set<string>): { hit: boolean; chars: n
   return { hit: bestChars >= 3, chars: bestChars };
 }
 
-function markPoisonAttempts(items: ActivityItem[]): ActivityItem[] {
+function markPoisonAttempts(items: ActivityItem[], own: string[], mine: Set<string>): ActivityItem[] {
   const recipients = new Set<string>();
   for (const it of items) {
-    if (it.direction === "out" && it.to) recipients.add(it.to.toLowerCase());
+    // Anybody can write a transfer of nothing in the name of this wallet.
+    if (it.direction === "out" && it.to && (mine.has(it.hash.toLowerCase()) || !isNothing(it))) recipients.add(it.to.toLowerCase());
   }
   const hasRecentSends = recipients.size > 0;
+  for (const address of own) recipients.add(address);
   for (const it of items) {
-    if (it.isDust) continue;
-    if (it.direction !== "in") continue;
-    if (!isSmallInbound(it)) continue;
-    if (!it.from) continue;
+    const faked = it.direction === "out" && isNothing(it) && !mine.has(it.hash.toLowerCase());
+    if (!faked && (it.direction !== "in" || !(it.isDust || isSmallInbound(it)))) continue;
+    const other = faked ? it.to : it.from;
+    if (!other) continue;
     // Two ways to flag as poison:
     //  1. Sender address shares 3+ leading or trailing hex chars with one of our
-    //     recent outbound recipients (vanity-grind poisoning).
+    //     recent outbound recipients or our own wallets (vanity-grind poisoning).
     //  2. Tiny inbound that arrives while we're actively sending (blind dust
     //     spray that polluters fan out to anyone with recent activity).
-    const sim = similarToAny(it.from, recipients);
+    const sim = similarToAny(other, recipients);
     if (sim.hit) {
       it.isDust = true;
       it.description = `${it.description ?? ""} [poison ${sim.chars}-char match]`.trim();
-    } else if (hasRecentSends) {
+    } else if (faked || (hasRecentSends && !it.isDust)) {
       it.isDust = true;
       it.description = `${it.description ?? ""} [dust spray]`.trim();
     }

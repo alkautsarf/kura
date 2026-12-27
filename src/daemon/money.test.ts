@@ -834,6 +834,23 @@ describe("what is refused", () => {
     expect(await send(SHARE, calls("transfer", FRIEND, ONE))).toMatchObject({ decision: "approve", countedUsd: 0.02, note: "kura knows no price for POOL, so it counted $0" });
   });
 
+  test("an address that only looks like one they know", async () => {
+    await set();
+    const like = (address: string) => `${address.slice(0, 10)}${"5".repeat(24)}${address.slice(-8)}`.toLowerCase() as Address;
+    const main = wallets.main.address;
+    expect((await send(USDC, calls("transfer", main, ONE))).reason).not.toBe("danger");
+    for (const address of [main, wallet]) expect(await send(USDC, calls("transfer", like(address), ONE / 10n ** 12n))).toMatchObject({ reason: "danger", findings: [{ id: "lookalike" }], error: expect.stringMatching(new RegExp(like(address), "i")) });
+    // Whose the other one is, it does not say.
+    expect((await send(USDC, calls("transfer", like(main), ONE / 10n ** 12n))).error).not.toMatch(new RegExp(`${main}|main`, "i"));
+    expect((await send(USDC, calls("approve", like(main), 0n))).reason).not.toBe("danger");
+    expect(await signs(payment(1, like(main)))).toMatchObject({ reason: "danger" });
+    // Also one that agents paid before.
+    const shop = "0x7a11000000000000000000000000000000005707";
+    expect((await send(USDC, calls("transfer", shop, ONE / 10n ** 12n))).decision).toBe("approve");
+    expect(await send(USDC, calls("transfer", like(shop), ONE / 10n ** 12n))).toMatchObject({ reason: "danger" });
+    expect((await send(USDC, calls("transfer", shop, ONE / 10n ** 12n))).decision).toBe("approve");
+  });
+
   test("somebody on a list of bad addresses", async () => {
     await set();
     flagged.add(FRIEND);

@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.2] - 2026-12-28
+
+### Added
+- The approval window warns of an address that starts and ends like one of your wallets or like one you paid before, and is another: it names the one it looks like, and approving takes `YES`, typed. Agents get a no for it.
+- The history marks tiny amounts from addresses that look like your own wallets too, not only from those that look like one you sent to, and transfers of nothing that somebody else wrote in your name.
+
 ## [0.6.1] - 2026-12-27
 
 ### Added
@@ -255,6 +261,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `encodeErc20Transfer(to, amount)` extracted to `core/decode-tx.ts`; CLI and TUI now share one ERC20 transfer encoder.
 - `DEFAULT_HOT_CAPABILITIES` constant + `mergeChains(hot)` helper added to `core/chains.ts` so CLI and TUI add flows can't drift on capability defaults.
 
+[0.6.2]: https://github.com/alkautsarf/kura/releases/tag/v0.6.2
 [0.6.1]: https://github.com/alkautsarf/kura/releases/tag/v0.6.1
 [0.6.0]: https://github.com/alkautsarf/kura/releases/tag/v0.6.0
 [0.5.1]: https://github.com/alkautsarf/kura/releases/tag/v0.5.1

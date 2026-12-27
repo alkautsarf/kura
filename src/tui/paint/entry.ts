@@ -68,7 +68,7 @@ export function entry(item: ActivityItem, coin: string, now = Date.now()): Entry
     item, text, ...said,
     day: item.timestamp ? dayOf(item.timestamp, now) : "No date known", at: item.timestamp ? clock(item.timestamp) : "",
     waits: !item.blockNumber, dust: !!item.isDust,
-    ...(alike ? { note: `The address it came from looks like one you sent to: ${alike} characters are the same. Never copy an address from here.` }
+    ...(alike ? { note: `${item.direction === "out" ? "It names" : "It came from"} an address that looks like one you know: ${alike} characters are the same. Never copy an address from here.` }
       : SPRAY.test(item.description ?? "") ? { note: "Almost nothing, sent to you right when you were active. Such rows want you to copy the wrong address." }
         : item.isDust ? { note: "Almost nothing, or a token without a known price. Home does not show it." } : {}),
   };

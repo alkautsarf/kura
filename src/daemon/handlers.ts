@@ -9,8 +9,9 @@ import {
   updateSessionChain,
   getWallet,
 } from "../core/config.ts";
-import { loadAllChains, getKnownChain, isLocalChain, networkKind, reloadHotChains } from "../core/chains.ts";
+import { loadAllChains, getKnownChain, isLocalChain, reloadHotChains } from "../core/chains.ts";
 import { agentName, isAgentsAddress } from "../core/agents.ts";
+import { lookalikeFinding, sentToBefore } from "../core/lookalike.ts";
 import { isMoneyAddress } from "../core/money/key.ts";
 import { claim, decide, enqueue, enrich, get, list as listPending, reset as resetPending, withdraw, type Decision } from "./requests.ts";
 import { clearProviderKeys, hasAnkrAdvanced } from "../core/providers.ts";
@@ -29,6 +30,7 @@ import { resolve as resolveName } from "../core/resolve.ts";
 import { tokenSecurity, addressSecurity } from "../core/goplus.ts";
 import { errorWords } from "../core/error-words.ts";
 import { getClient, LOCAL_PATIENCE } from "../core/rpc.ts";
+import { combine } from "../core/risk/engine.ts";
 import { assess } from "../core/risk/index.ts";
 import { signAndSend, signPersonalMessage, signTypedDataV4, type SignGuard, type Signer } from "../core/signer.ts";
 
@@ -232,6 +234,7 @@ export const handleRequestGet: JsonHandler = async (_req, url) => {
     approved: entry.resolved,
     simulation: entry.simulation,
     risk: entry.risk,
+    warned: entry.warned,
     semantic: entry.semantic,
     enriched: entry.enriched,
   });
@@ -421,14 +424,20 @@ export const handleRequestsCreate: JsonHandler = async (req) => {
     if (simulation) enrich(pending.id, { simulation });
   });
 
+  const typedPromise = body.kind === "eth_signTypedData_v4"
+    ? describeTypedData((body.payload.params as unknown[] | undefined)?.[1], body.chainId).catch(() => ({ allows: "unknown" as const, spender: undefined, details: undefined }))
+    : Promise.resolve(undefined);
+  // Everybody who gets or may take something. To take a permission back is fine.
+  const warnedPromise = Promise.all([semanticPromise, typedPromise]).then(([semantic, typed]) => (semantic?.allows === "none" || typed?.allows === "none" ? undefined
+    : lookalikeFinding(body.chainId, [typed?.spender, typed?.details?.to as string | undefined, semantic?.spender?.address, semantic?.recipient?.address, isWrite ? to : undefined]))).catch(() => undefined);
+  warnedPromise.then((warned) => { if (warned) enrich(pending.id, { warned }); });
+
   const preprocessPromise = (async () => {
     const cfg = await getConfig();
     const [simulation, semantic] = await Promise.all([simPromise, semanticPromise]);
-    const typed = body.kind === "eth_signTypedData_v4"
-      ? await describeTypedData((body.payload.params as unknown[] | undefined)?.[1], body.chainId).catch(() => ({ allows: "unknown" as const, spender: undefined }))
-      : undefined;
+    const typed = await typedPromise;
     const riskKind = semantic?.kind === "approve" ? "approve" : semantic?.kind === "transfer" ? "send" : mapRiskKind(body.kind, data);
-    const risk = await assess({
+    const checked = await assess({
       kind: riskKind,
       chainId: body.chainId,
       from,
@@ -443,6 +452,7 @@ export const handleRequestsCreate: JsonHandler = async (req) => {
       recipient: riskKind === "send" ? semantic?.recipient?.address : undefined,
       config: { safeThresholdUsd: cfg.safeThresholdUsd, knownRecipients: riskKind === "send" ? await sentToBefore(body.chainId) : undefined },
     }).catch(() => ({ level: "review" as const, findings: [] }));
+    const warned = await warnedPromise, risk = warned ? combine([warned, ...checked.findings]) : checked;
     enrich(pending.id, { risk });
     return { simulation, risk, semantic };
   })();
@@ -623,14 +633,6 @@ function enrichedDescription(
   // A token gives itself its name: the address tells a false one from the real.
   const which = /^0x[0-9a-f]{40}$/.test(inn.token) ? ` (${fmtAddr(inn.token as Address, 4)})` : "";
   return { text: `Swap ${words} for ~${fmtCompact(inn.delta, inn.decimals)} ${inn.symbol}${which}${venue}`, coin };
-}
-
-// Where the wallets sent something before, from the log of what was signed. On a
-// real network only what went out on one counts.
-async function sentToBefore(chainId: number): Promise<Set<string>> {
-  const real = networkKind(chainId) === "real";
-  const events = (await readAudit({ type: "tx_signed" }).catch(() => [])).filter((e) => !real || networkKind(Number(e.payload.chainId)) === "real");
-  return new Set(events.map((e) => String(e.payload.recipient ?? e.payload.to ?? "").toLowerCase()));
 }
 
 function weiOf(value: unknown): bigint | undefined {

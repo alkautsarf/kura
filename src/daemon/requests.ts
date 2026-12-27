@@ -1,7 +1,7 @@
 import { spawn } from "bun";
 import { existsSync } from "node:fs";
 import { resolve as resolvePath } from "node:path";
-import type { PendingRequest, RiskResult, SimulationResult } from "../core/types.ts";
+import type { PendingRequest, RiskFinding, RiskResult, SimulationResult } from "../core/types.ts";
 import type { SemanticTx } from "../core/decode-tx.ts";
 import { emit } from "./events.ts";
 import { logAudit } from "../core/audit-log.ts";
@@ -26,6 +26,8 @@ export interface PendingEntry {
   simulation?: SimulationResult;
   risk?: RiskResult;
   semantic?: SemanticTx;
+  // Known before the other checks are through, and whatever becomes of them.
+  warned?: RiskFinding;
   enriched: boolean;
   // Fires when an approved request is taken back before it was signed.
   withdrawn: AbortController;
@@ -97,13 +99,14 @@ export function enqueue(
 
 export function enrich(
   id: string,
-  meta: { simulation?: SimulationResult; risk?: RiskResult; semantic?: SemanticTx },
+  meta: { simulation?: SimulationResult; risk?: RiskResult; semantic?: SemanticTx; warned?: RiskFinding },
 ): void {
   const entry = queue.get(id);
   if (!entry) return;
   if (meta.simulation !== undefined) entry.simulation = meta.simulation;
   if (meta.risk !== undefined) entry.risk = meta.risk;
   if (meta.semantic !== undefined) entry.semantic = meta.semantic;
+  if (meta.warned !== undefined) entry.warned = meta.warned;
   entry.enriched = true;
   emit("request:enriched", { id });
 }

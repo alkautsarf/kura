@@ -292,6 +292,14 @@ describe("something new", () => {
     expect(p.seen.decided).toEqual([]);
   });
 
+  test("a warning told early holds, also when the other checks never come", async () => {
+    const now = detail({ risk: undefined, warned: finding(1, "danger") }), p = await draw(now, async () => now, { patienceMs: 300 });
+    await p.says("the checks could not be done");
+    expect(await p.says("Approve by typing YES")).toContain(finding(1, "danger").message);
+    await p.press("a");
+    expect(p.seen.decided).toEqual([]);
+  });
+
   test("checks that never come leave the decision to him, and it says so", async () => {
     const now = detail({ risk: undefined }), p = await draw(now, async () => now, { patienceMs: 300 });
     await p.press("a");

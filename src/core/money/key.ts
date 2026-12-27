@@ -24,11 +24,11 @@ let known: Known | undefined;
 export const forgetKey = (): void => { known = undefined; };
 // Without asking the Keychain. As long as nobody needed the key, the count says
 // whose it is.
-export function isMoneyAddress(address: unknown): boolean {
-  let own: string | undefined = known?.address;
-  if (!own) try { own = /"address":"(0x[0-9a-fA-F]{40})"/.exec(readFileSync(itemPath(), "utf8"))?.[1]; } catch {}
-  return !!own && typeof address === "string" && address.toLowerCase() === own.toLowerCase();
+export function ownMoneyAddress(): string | undefined {
+  if (known) return known.address;
+  try { return /"address":"(0x[0-9a-fA-F]{40})"/.exec(readFileSync(itemPath(), "utf8"))?.[1]; } catch { return undefined; }
 }
+export const isMoneyAddress = (address: unknown): boolean => typeof address === "string" && address.toLowerCase() === ownMoneyAddress()?.toLowerCase();
 const know = (key: Hex): Known => (known = {
   address: privateKeyToAccount(key).address,
   seal: createHmac("sha256", Buffer.from(key.slice(2), "hex")).update("kura agents money count v1").digest(),

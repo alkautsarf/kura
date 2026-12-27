@@ -3,6 +3,7 @@ import { agentsWallet, logAgents, type AgentsEntry } from "../core/agents.ts";
 import { errorWords } from "../core/error-words.ts";
 import { addressSecurity } from "../core/goplus.ts";
 import { behind, lost, notAllowed, OVER, readItem, whyOff, writeItem } from "../core/money/item.ts";
+import { lookalikeOf, ownAddresses, paidBefore } from "../core/lookalike.ts";
 import { moneyAccount, moneyAddress } from "../core/money/key.ts";
 import { count, left, onTheirWay, refusal, setRule, SLOT, switchOff, without } from "../core/money/ledger.ts";
 import { lockHeld, OTHER_DAEMON } from "../core/money/lock.ts";
@@ -154,7 +155,7 @@ export interface MoneyRequest {
   typed?: unknown;
   message?: string;
 }
-export type MoneyLog = Partial<Pick<AgentsEntry, "wallet" | "usd" | "gone" | "fee" | "into" | "got" | "until" | "allowed" | "nonce" | "txHash">> & { what: string };
+export type MoneyLog = Partial<Pick<AgentsEntry, "wallet" | "usd" | "gone" | "fee" | "into" | "got" | "until" | "allowed" | "nonce" | "txHash" | "to">> & { what: string };
 export interface MoneyAnswer { accounts?: Address[]; signature?: Hex; txHash?: Hex; reason?: "unclear"; error?: string; countedUsd?: number; leftUsd?: number; note?: string }
 
 // Its address when it answers for this network. A transaction and typed data on a
@@ -267,6 +268,7 @@ async function sign(job: Job): Promise<{ did: "signed"; answer: MoneyAnswer }> {
   } else cost = readSignIn(ask.message ?? "", { wallet: address, site: ask.site, on: item.on });
   const { cents, allows, until } = cost, [allow] = allows;
   about.what = cost.what;
+  await lookalikes(chainId, who);
   await lists(ask, who);
   const no = refusal(item, seen.now, cents, allows.length);
   if (no) throw no;
@@ -280,7 +282,7 @@ async function sign(job: Job): Promise<{ did: "signed"; answer: MoneyAnswer }> {
     return ask.typed === undefined ? signText(account, ask.message!) : account.signTypedData(ask.typed as never);
   };
   const signature = await (next === item ? made(() => {}) : writtenFirst(item, next, made));
-  Object.assign(about, { usd: usd(cents), gone: paid ? usd(cents) : 0, until, nonce: allow?.nonce, allowed: allow && [allow.token, allow.spender, String(allow.raw)] });
+  Object.assign(about, { usd: usd(cents), gone: paid ? usd(cents) : 0, to: paid ? who[0] : undefined, until, nonce: allow?.nonce, allowed: allow && [allow.token, allow.spender, String(allow.raw)] });
   return { did: "signed", answer: { signature, countedUsd: usd(cents), ...leftUsd(next, seen.now), note: cost.note } };
 }
 
@@ -293,13 +295,15 @@ async function transact(job: Job, wanted: Wanted): Promise<{ did: "sent"; answer
   const tx = await filled(wanted, seen, address, replaces, offerOf(item, chainId));
   const read = await readTx(tx, around);
   about.what = read.what;
+  // To take a permission back is always fine.
+  if (read.kind !== "allows" || read.cents || read.allows.length) await lookalikes(chainId, read.who);
   const [tried, fee] = await Promise.all([trial(tx, read, around, { open: item.open, replaces }), feeCents(tx, around), lists(ask, read.who)]);
   about.what = tried.what;
   const cents = tried.cents + fee, [allow] = tried.allows, opens = tried.allows.filter((it) => it.until === undefined).length, no = refusal(item, seen.now, cents, opens);
   if (no) throw no;
   // Written down before it goes out, and again with what became of it.
   const noted = (txHash: Hex) => {
-    Object.assign(about, { usd: usd(cents), txHash, nonce: tx.nonce, gone: usd(tried.gone), into: tried.into, got: tried.got.length ? tried.got : undefined, until: allow?.until, allowed: allow && [allow.token, allow.spender, String(allow.raw)] });
+    Object.assign(about, { usd: usd(cents), txHash, nonce: tx.nonce, to: read.kind === "pays" ? read.who[0] : undefined, gone: usd(tried.gone), into: tried.into, got: tried.got.length ? tried.got : undefined, until: allow?.until, allowed: allow && [allow.token, allow.spender, String(allow.raw)] });
     return logAgents({ site: ask.site, agent: ask.agent, chainId, ...about, did: "sent", reason: "unclear" });
   };
   const { hash, unclear, instead, item: next, now, receipt } = await sent(tx, { item, seen, replaces, cost: tried, fee, agent: ask.agent, address, noted, guard: stillFine({ ...job, seen }, item, cents, opens) })
@@ -411,6 +415,15 @@ async function receiptOf({ status, gasUsed, effectiveGasPrice, ...rest }: Transa
 // --- lists of bad sites and addresses --------------------------------------
 
 const LISTS_MS = 1_500;
+const danger = (id: string, message: string) => new Refusal("danger", message, { findings: [{ level: "danger", id, message }] });
+
+// Before anything else, and without asking anybody. Whose the other address is
+// stays between the user and kura.
+async function lookalikes(chainId: number, who: Address[]): Promise<void> {
+  const [own, paid] = await Promise.all([ownAddresses(), paidBefore(chainId)]), like = who.find((it) => lookalikeOf(it, own, paid));
+  if (like) throw danger("lookalike", `${like} starts and ends like an address the user knows, and is another one: ask the user for the right one`);
+}
+
 // No answer does not stop it: the limit holds. That is also why a contract kura
 // knows by name needs no list: the large ones stand on some for what others did through them.
 async function lists({ site, chainId }: MoneyRequest, who: Address[]): Promise<void> {
@@ -420,7 +433,6 @@ async function lists({ site, chainId }: MoneyRequest, who: Address[]): Promise<v
     site ? soon(checkOrigin(new URL(site).hostname)) : undefined,
     ...unknown.map(async (address) => ({ address, flags: collectAddressFlags((await soon(addressSecurity(address, chainId))) ?? null) })),
   ]);
-  const danger = (id: string, message: string) => new Refusal("danger", message, { findings: [{ level: "danger", id, message }] });
   if (verdict === "blocked") throw danger("phishing-blocked", `${new URL(site!).host} is on a list of sites that steal`);
   const bad = known.find((it) => it.flags.length);
   if (bad) throw danger("address-flagged", `${bad.address} is on a list of bad addresses: ${bad.flags.join(", ")}`);

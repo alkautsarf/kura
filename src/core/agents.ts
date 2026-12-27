@@ -144,6 +144,8 @@ export interface AgentsEntry {
   // What left minus what came back, and the fee as it was in the end.
   gone?: number;
   fee?: number;
+  // Who was paid.
+  to?: Address;
   // The contract that got it and gave nothing with a price back.
   into?: Address;
   // The tokens that came in.

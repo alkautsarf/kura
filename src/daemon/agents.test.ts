@@ -1,11 +1,12 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, readFileSync, rmSync, writeFileSync, mkdirSync, utimesSync } from "node:fs";
 import { join } from "node:path";
-import { parseTransaction, recoverMessageAddress, recoverTransactionAddress, recoverTypedDataAddress, stringToHex, type Hex } from "viem";
+import { encodeFunctionData, erc20Abi, parseTransaction, recoverMessageAddress, recoverTransactionAddress, recoverTypedDataAddress, stringToHex, type Hex } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
-import { counted, ask, audit, call, chain, grant, home, keychain, settle, SITE, startDaemon, terminal, touchId, until, wallets, web, writeState } from "../testing/stand-ins.ts";
+import { counted, ask, audit, call, chain, grant, home, keychain, settle, simulation, SITE, startDaemon, terminal, touchId, until, wallets, web, writeState } from "../testing/stand-ins.ts";
 import { forgetNumbers } from "../core/signer.ts";
 import { agentsWallet, readAgentsLog, startAgents, stopAgents } from "../core/agents.ts";
+import type { Address } from "../core/types.ts";
 import { changeHotChains, loadHotChains, networkKind, reloadHotChains, writeHotChains } from "../core/chains.ts";
 import { upsertWallet } from "../core/config.ts";
 import { createGeneratedWallet } from "../core/wallet.ts";
@@ -204,6 +205,42 @@ describe("nothing leads from one wallet to the other", () => {
     let findings: { id: string }[] = [];
     await until(async () => { findings = (await call(`/requests/${r.id}`)).body.risk?.findings ?? []; return findings.length > 0; }, "findings");
     expect(findings.map((f) => f.id)).toContain("new-recipient");
+  });
+
+  describe("his window warns of an address that only looks like one of his wallets", () => {
+    const own = wallets.second.address, fake = `${own.slice(0, 10)}${"0".repeat(24)}${own.slice(-8)}`.toLowerCase() as Address;
+    const said = `${fake} only looks like the wallet second, which is ${own}. It is another address`;
+    const erc20 = (functionName: "transfer" | "transferFrom" | "approve", ...args: unknown[]) => ({ to: TOKEN, data: encodeFunctionData({ abi: erc20Abi, functionName, args } as never) });
+    const TOKEN = "0x00000000000000000000000000000000000000c1", ME = wallets.main.address;
+    const found = async (body: object) => {
+      const r = await ask({ kind: "eth_sendTransaction", ...body });
+      let risk: { level: string; findings: { id: string; message: string }[] } | undefined;
+      await until(async () => { risk = (await call(`/requests/${r.id}`)).body.risk; return !!risk; }, "findings");
+      return { level: risk!.level, message: risk!.findings.find((f) => f.id === "lookalike")?.message.toLowerCase() };
+    };
+    const typed = { domain: { name: "Token", version: "1", chainId: 8453, verifyingContract: TOKEN }, primaryType: "TransferWithAuthorization",
+      types: { TransferWithAuthorization: [["from", "address"], ["to", "address"], ["value", "uint256"], ["validAfter", "uint256"], ["validBefore", "uint256"], ["nonce", "bytes32"]].map(([name, type]) => ({ name, type })) },
+      message: { from: ME, to: fake, value: "1", validAfter: "0", validBefore: "1900000000", nonce: `0x${"1".repeat(64)}` } };
+
+    for (const [what, body] of Object.entries({
+      "coin": { payload: { to: fake, value: "0x1" } }, "coin with data": { payload: { to: fake, value: "0x1", data: "0x00" } },
+      "a token": { payload: erc20("transfer", fake, 1n) }, "a token, from": { payload: erc20("transferFrom", ME, fake, 1n) }, "an approval": { payload: erc20("approve", fake, 1n) },
+      "a payment by signature": { kind: "eth_signTypedData_v4", payload: { params: [ME, JSON.stringify(typed)] } },
+    })) test(what, async () => { expect(await found(body)).toEqual({ level: "danger", message: said.toLowerCase() }); });
+
+    test("and not of the real one, or when a permission is taken back", async () => {
+      expect((await found({ payload: { to: own, value: "0x1" } })).message).toBeUndefined();
+      expect((await found({ payload: erc20("approve", fake, 0n) })).message).toBeUndefined();
+    });
+
+    test("before the other checks are through", async () => {
+      simulation.gate.hold();
+      const r = await ask({ kind: "eth_sendTransaction", payload: { to: fake, value: "0x1" } });
+      let detail: { warned?: { level: string; message: string }; risk?: unknown } = {};
+      await until(async () => { detail = (await call(`/requests/${r.id}`)).body; return !!detail.warned; }, "the warning");
+      expect(detail).toMatchObject({ warned: { level: "danger", message: said } });
+      expect(detail.risk).toBeUndefined();
+    });
   });
 
   test("no wallet of his can take its name or its address", async () => {
